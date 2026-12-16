@@ -129,15 +129,12 @@ extension SpeechSynthesisRequest {
     ///
     /// - the model accepts the markup of the text;
     /// - the text has a character that is not whitespace;
-    /// - ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch`` are finite and greater than 0,
-    ///   and the model applies them;
+    /// - ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch`` are finite and greater than 0;
     /// - ``SynthesisOptions/volume`` is from 0 through 1;
     /// - ``SynthesisOptions/sampleRate`` is finite and at least 1.
     ///
-    /// The method checks the request against what the capabilities state, and no more.
-    /// A model can refuse a request that passes: the capabilities do not state every combination.
-    /// For example, ``SystemSpeechSynthesisModel`` changes the rate, and it accepts SSML,
-    /// but it refuses a rate with SSML when it makes the executor.
+    /// A rate or a pitch that the model does not apply passes the check: the model ignores it.
+    /// A model can also refuse a request that passes, such as one with a voice that it does not have.
     ///
     /// - Parameter capabilities: The capabilities of the model that receives the request.
     /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``,
@@ -157,7 +154,7 @@ extension SpeechSynthesisRequest {
             guard rate.isFinite, rate > 0 else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The rate must be greater than 0; it is \(rate).")
             }
-            guard capabilities.adjustsRate else {
+            guard capabilities.adjustsRate || !SynthesisOptions.unsupportedOptionsAreErrors else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The model cannot change the rate of speech.")
             }
         }
@@ -167,7 +164,7 @@ extension SpeechSynthesisRequest {
                     "The pitch must be greater than 0; it is \(pitch)."
                 )
             }
-            guard capabilities.adjustsPitch else {
+            guard capabilities.adjustsPitch || !SynthesisOptions.unsupportedOptionsAreErrors else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The model cannot change the pitch of speech.")
             }
         }

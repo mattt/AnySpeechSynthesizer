@@ -50,7 +50,7 @@ import AVFoundation
 /// - **Pitch.** ``SynthesisOptions/pitch`` is the utterance's pitch multiplier, limited to the range from 0.5 through 2.
 /// - **Markup.** The model accepts plain text and SSML.
 ///   The system ignores an utterance's rate and pitch for SSML,
-///   so with SSML these two options are an error, also as custom options; use the `<prosody>` element.
+///   so with SSML the model ignores these two options, also as custom options; use the `<prosody>` element.
 ///   A voice that an SSML text names in a `<voice>` element is the system's business.
 ///   On macOS 27, the system finds such a voice by its identifier, and not by a name such as Eddy.
 ///   For a value that it does not find, the system speaks with another voice and reports no error.
@@ -143,7 +143,7 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
     ///   ``SpeechSynthesisError/Kind/voiceNotFound`` for a voice that is not installed,
     ///   ``SpeechSynthesisError/Kind/unsupportedLanguage`` for a language with no voice,
     ///   ``SpeechSynthesisError/Kind/invalidText`` for SSML that the system cannot read,
-    ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a rate or a pitch with SSML.
+    ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for an option that is out of range.
     public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
         try makeExecutor(for: request, systemVoiceCount: AVSpeechSynthesisVoice.speechVoices().count)
     }
@@ -184,7 +184,8 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
         let utterance: AVSpeechUtterance
         switch request.text.markup {
         case .ssml:
-            guard rate == nil, pitch == nil else {
+            // The system ignores an utterance's rate and pitch for SSML, so the model cannot apply them.
+            guard (rate == nil && pitch == nil) || !SynthesisOptions.unsupportedOptionsAreErrors else {
                 throw SpeechSynthesisError.unsupportedConfiguration(
                     "The system model ignores the rate and the pitch for SSML. Use the prosody element."
                 )

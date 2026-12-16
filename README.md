@@ -157,8 +157,9 @@ try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.wav"), opti
 The synthesizer applies `volume` and `sampleRate` for every model.
 Default sample rates vary by model and voice.
 Check `capabilities` for `rate` and `pitch` support.
-A `rate` or `pitch` that the model can't apply, or a value out of range,
-causes an `unsupportedConfiguration` error.
+Models ignore options that they can't apply,
+such as a `rate` for a model with one speed or another model's custom options.
+A value out of range causes an `unsupportedConfiguration` error.
 A `language` without a voice causes an `unsupportedLanguage` error.
 
 Use custom options for model-specific settings.
@@ -274,7 +275,7 @@ The custom `rate` option sets the utterance rate directly.
 gain was 0.25 for Samantha, 0.5 for Fred, and 0.16 for Eddy.
 
 **SSML.** The system ignores the utterance's rate and pitch,
-so `rate` and `pitch` are errors even as custom options.
+so `rate` and `pitch` have no effect, even as custom options.
 Use `<prosody>`.
 
 For unknown `<voice>` identifiers, including names like Eddy,

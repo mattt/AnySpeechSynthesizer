@@ -265,16 +265,25 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
-    @Test func rateAndPitchWithSSMLAreErrors() async throws {
-        // The system ignores these settings for SSML, so the model refuses them, also as custom options.
+    @Test func rateAndPitchWithSSMLAreIgnored() async throws {
+        // The system ignores these settings for SSML, so the model cannot apply them, also as custom options.
+        let text = SpeechText.ssml("<speak>\(Self.sentence)</speak>")
+        let normal = try await synthesizer.synthesize(text)
         var customRate = SynthesisOptions()
-        customRate[custom: SystemSpeechSynthesisModel.self] = .init(rate: 0.6)
+        customRate[custom: SystemSpeechSynthesisModel.self] = .init(rate: 0.7)
         var customPitch = SynthesisOptions()
         customPitch[custom: SystemSpeechSynthesisModel.self] = .init(pitchMultiplier: 1.5)
-        for options in [SynthesisOptions(rate: 1.5), SynthesisOptions(pitch: 1.5), customRate, customPitch] {
-            await expectError(.unsupportedConfiguration) {
-                _ = try await synthesizer.synthesize(.ssml("<speak>Hello.</speak>"), options: options)
-            }
+        for options in [SynthesisOptions(rate: 2), SynthesisOptions(pitch: 1.5), customRate, customPitch] {
+            let audio = try await synthesizer.synthesize(text, options: options)
+            expectSpeech(audio)
+            // The speech has its normal length, within 5 percent. A rate of 2 gives half the length for plain text.
+            #expect(abs(audio.duration - normal.duration) < 0.05 * normal.duration)
+        }
+        // A value out of range is an error with SSML too.
+        var invalid = SynthesisOptions()
+        invalid[custom: SystemSpeechSynthesisModel.self] = .init(rate: 2)
+        await expectError(.unsupportedConfiguration) {
+            _ = try await synthesizer.synthesize(text, options: invalid)
         }
     }
 

@@ -11,8 +11,11 @@ import Foundation
 /// ```
 ///
 /// A model states in ``SpeechSynthesisCapabilities`` whether it can change ``rate`` and ``pitch``.
-/// When you set an option that the model cannot apply,
-/// synthesis throws an error of the kind ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
+/// A model ignores an option that it cannot apply, and synthesis does not fail:
+/// a rate for a model that has one speed, or the custom options of another model.
+/// Check the capabilities when the option matters to you.
+/// A value that is out of range or not finite is an error of the kind
+/// ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for every model.
 /// The package applies ``volume`` and ``sampleRate`` itself, so they work with every model.
 ///
 /// A setting that only one model has goes in that model's custom options:
@@ -140,4 +143,14 @@ private struct CustomOptionsStorage: Sendable, Equatable {
                 rhs.entries[key].map { entry.isEqual($0.value) } ?? false
             }
     }
+}
+
+extension SynthesisOptions {
+    /// Whether an option that a model cannot apply is an error.
+    ///
+    /// With `false`, a model ignores such an option, as the providers of AnyLanguageModel do.
+    /// This is the one place that decides the rule: ``SpeechSynthesisRequest/validate(for:)``
+    /// and ``SystemSpeechSynthesisModel`` read it.
+    /// A value that is out of range or not finite is an error with either setting.
+    static let unsupportedOptionsAreErrors = false
 }

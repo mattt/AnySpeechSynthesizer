@@ -36,7 +36,8 @@ Filter by language with ``SpeechSynthesizer/Voice/supports(_:)``.
 
 With ``SynthesisOptions``, the synthesizer applies volume and sample rate.
 Each model handles rate and pitch.
-Unsupported options and markup throw errors.
+Models ignore options that they can't apply.
+Unsupported markup and values out of range throw errors.
 
 Install assets with the ``AssetInstallationRequest``
 from ``SpeechSynthesizer/assetInstallationRequest()``.

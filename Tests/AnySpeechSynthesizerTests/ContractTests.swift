@@ -117,12 +117,28 @@ struct ContractTests {
         }
     }
 
-    @Test func optionsThatTheModelCannotApplyAreErrors() async throws {
+    @Test func optionsThatTheModelCannotApplyAreIgnored() async throws {
+        // The model does not change the rate or the pitch, and it has no custom options of the system model.
+        let model = FakeModel()
+        #expect(!model.capabilities.adjustsRate && !model.capabilities.adjustsPitch)
+        var options = SynthesisOptions(rate: 1.5, pitch: 0.8)
+        options[custom: SystemSpeechSynthesisModel.self] = .init(rate: 0.9)
+        let audio = try await SpeechSynthesizer(model: model).synthesize("Hello.", options: options)
+        #expect(audio.samples.channels == [model.samples])
+        // The model gets the options as they are, so a model that applies a part of them can.
+        #expect(model.log.requests.map(\.options) == [options])
+        #expect(!SynthesisOptions.unsupportedOptionsAreErrors)
+    }
+
+    @Test func valuesOutOfRangeAreErrorsForEveryModel() async throws {
         let model = FakeModel()
         let synthesizer = SpeechSynthesizer(model: model)
         let refused = [
-            SynthesisOptions(rate: 1.5),
-            SynthesisOptions(pitch: 1.5),
+            SynthesisOptions(rate: 0),
+            SynthesisOptions(rate: -1),
+            SynthesisOptions(rate: .nan),
+            SynthesisOptions(pitch: 0),
+            SynthesisOptions(pitch: .infinity),
             SynthesisOptions(volume: 1.5),
             SynthesisOptions(volume: -0.1),
             SynthesisOptions(sampleRate: 0),
@@ -435,8 +451,9 @@ struct ContractTests {
         #expect(throws: SpeechSynthesisError.self) {
             try SpeechSynthesisRequest(text: .ssml("<speak>Hello.</speak>")).validate(for: plain)
         }
+        try SpeechSynthesisRequest(text: SpeechText("Hello."), options: SynthesisOptions(rate: 2)).validate(for: plain)
         #expect(throws: SpeechSynthesisError.self) {
-            try SpeechSynthesisRequest(text: SpeechText("Hello."), options: SynthesisOptions(rate: 2)).validate(
+            try SpeechSynthesisRequest(text: SpeechText("Hello."), options: SynthesisOptions(rate: 0)).validate(
                 for: plain
             )
         }
