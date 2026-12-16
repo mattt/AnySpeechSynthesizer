@@ -9,11 +9,14 @@ import Synchronization
 /// - The system calls back on the main thread, whichever thread starts the write.
 /// - A buffer with no frames arrives after each part of a long text, not only at the end.
 ///   The delegate's `didFinish` is the end.
-/// - `stopSpeaking(at:)` does not stop a write. Releasing the synthesizer stops the callbacks.
+/// - `stopSpeaking(at:)` does not stop a write. Releasing the synthesizer stops the callbacks,
+///   also when another thread releases it: 200 releases off the main thread during a write
+///   gave no callback afterward.
 /// - The system delivers the audio much faster than real time and does not wait for a reader.
+/// - An SSML text with two voices gives buffers at each voice's sample rate.
 final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     /// The most frames in one piece, so that a reader gets the start of a long text early.
-    private static let maximumPieceLength = 16_384
+    static let maximumPieceLength = 16_384
 
     private struct State: @unchecked Sendable {
         /// The utterance until the first call, which starts the write.
@@ -23,30 +26,38 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     }
 
     private let state: Mutex<State>
-    private let queue = Queue()
+
+    /// The audio that is not read yet. The synthesizer's callback and its delegate hold the queue
+    /// and not the executor, so the executor's release also releases the synthesizer.
+    let queue = SystemSpeechQueue()
 
     init(utterance: AVSpeechUtterance) {
         state = Mutex(State(utterance: utterance))
     }
 
+    /// Whether the executor holds a synthesizer, which it does from the first call until the end.
+    var isWriting: Bool {
+        state.withLock { $0.synthesizer != nil }
+    }
+
     func next() async throws -> AudioSamples? {
-        try Task.checkCancellation()
-        start()
-        let queue = queue
-        let piece = await withTaskCancellationHandler {
-            await queue.next(maximumLength: Self.maximumPieceLength)
-        } onCancel: {
-            queue.close(with: .success(()))
-        }
-        if Task.isCancelled {
+        guard !Task.isCancelled else {
+            // A call in a cancelled task ends the utterance, also when no call was waiting.
+            queue.close(with: .cancelled)
             stop()
             throw CancellationError()
         }
-        switch piece {
-        case .success(let samples):
+        start()
+        let queue = queue
+        do {
+            let samples = try await withTaskCancellationHandler {
+                try await queue.next(maximumLength: Self.maximumPieceLength)
+            } onCancel: {
+                queue.close(with: .cancelled)
+            }
             if samples == nil { stop() }
             return samples
-        case .failure(let error):
+        } catch {
             stop()
             throw error
         }
@@ -74,112 +85,151 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
             state.synthesizer = nil
         }
     }
+}
 
-    /// The audio that the system has delivered and that is not read yet.
+/// The audio that the system has delivered for one utterance and that is not read yet.
+///
+/// The queue is the synthesizer's delegate. It learns the end of the utterance from the delegate's calls:
+/// `didFinish` is the normal end, and `didCancel` is a cancellation, which a reader gets as `CancellationError`.
+final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
+    /// How the audio of an utterance ended.
+    enum End {
+        /// The system spoke the whole utterance.
+        case finished
+        /// The task or the system cancelled the utterance.
+        case cancelled
+        /// The system returned audio that the package cannot use.
+        case failed(SpeechSynthesisError)
+    }
+
+    private struct State {
+        var pending: [AudioSamples] = []
+        /// The index of the first piece in `pending` that is not read.
+        /// Read pieces stay in the array until ``compact()`` removes them,
+        /// so reading does not move the rest of the array each time.
+        var head = 0
+        var end: End?
+        var waiters: [CheckedContinuation<Void, Never>] = []
+        var callbackCount = 0
+
+        /// Removes the pieces that are read, when they are most of the array.
+        mutating func compact() {
+            if head == pending.count {
+                pending.removeAll(keepingCapacity: head < 4_096)
+                head = 0
+            } else if head >= 1_024, head * 2 >= pending.count {
+                pending.removeFirst(head)
+                head = 0
+            }
+        }
+
+        /// Takes every waiting reader, to resume them outside the lock.
+        mutating func takeWaiters() -> [CheckedContinuation<Void, Never>] {
+            defer { waiters = [] }
+            return waiters
+        }
+    }
+
+    private let state = Mutex(State())
+
+    /// The number of buffers that the system has delivered, including those with no frames.
+    var callbackCount: Int { state.withLock { $0.callbackCount } }
+
+    /// The number of readers that wait for audio.
+    var waiterCount: Int { state.withLock { $0.waiters.count } }
+
+    /// Adds a buffer from the system. Runs on the system's callback thread.
+    func append(_ buffer: AVAudioBuffer) {
+        guard let buffer = buffer as? AVAudioPCMBuffer, let samples = PCM.samples(from: buffer) else {
+            state.withLock { $0.callbackCount += 1 }
+            close(with: .failed(.invalidResult("The system returned audio that is not PCM: \(buffer.format).")))
+            return
+        }
+        // A voice has one channel. For another count, the average of the channels keeps the speech.
+        var mono = samples.channels.first ?? []
+        if samples.channelCount > 1 {
+            for channel in samples.channels.dropFirst() {
+                for index in mono.indices { mono[index] += channel[index] }
+            }
+            let scale = 1 / Float(samples.channelCount)
+            for index in mono.indices { mono[index] *= scale }
+        }
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.callbackCount += 1
+            guard state.end == nil, !mono.isEmpty else { return [] }
+            state.pending.append(AudioSamples(mono, sampleRate: samples.sampleRate))
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Ends the audio. The first end is the one that counts.
+    func close(with end: End) {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            if state.end == nil { state.end = end }
+            return state.takeWaiters()
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Waits for audio and returns what has arrived at one sample rate, up to a maximum length.
     ///
-    /// The synthesizer's callback and its delegate hold the queue and not the executor,
-    /// so the executor's release also releases the synthesizer.
-    private final class Queue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
-        private struct State {
-            var pending: [[Float]] = []
-            var pendingLength = 0
-            var sampleRate: Double?
-            var end: Result<Void, SpeechSynthesisError>?
-            var waiter: CheckedContinuation<Void, Never>?
-        }
-
-        private let state = Mutex(State())
-
-        /// Adds a buffer from the system. Runs on the system's callback thread.
-        func append(_ buffer: AVAudioBuffer) {
-            guard let buffer = buffer as? AVAudioPCMBuffer, let samples = PCM.samples(from: buffer) else {
-                close(
-                    with: .failure(.invalidResult("The system returned audio that is not PCM: \(buffer.format)."))
-                )
-                return
-            }
-            guard samples.frameCount > 0 else { return }
-            // A voice has one channel. For another count, the average of the channels keeps the speech.
-            var mono = samples.channels[0]
-            if samples.channelCount > 1 {
-                for channel in samples.channels.dropFirst() {
-                    for index in mono.indices { mono[index] += channel[index] }
+    /// More than one task can call this method at the same time.
+    /// Every call returns: an arrival or an end resumes all of the waiting readers,
+    /// and each takes what is there.
+    ///
+    /// - Returns: A piece of audio, or `nil` after the normal end.
+    /// - Throws: `CancellationError` after a cancellation, or the error that ended the audio.
+    func next(maximumLength: Int) async throws -> AudioSamples? {
+        while true {
+            let piece = try state.withLock { state -> AudioSamples?? in
+                switch state.end {
+                case .cancelled:
+                    // Audio from before a cancellation is not part of a result.
+                    state.pending = []
+                    state.head = 0
+                    throw CancellationError()
+                case .failed(let error):
+                    throw error
+                case .finished, nil:
+                    break
                 }
-                let scale = 1 / Float(samples.channelCount)
-                for index in mono.indices { mono[index] *= scale }
-            }
-            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
-                guard state.end == nil else { return nil }
-                if let sampleRate = state.sampleRate, sampleRate != samples.sampleRate {
-                    state.end = .failure(
-                        .invalidResult(
-                            "The system changed the sample rate from \(sampleRate) Hz to \(samples.sampleRate) Hz."
-                        )
-                    )
-                } else {
-                    state.sampleRate = samples.sampleRate
-                    state.pending.append(mono)
-                    state.pendingLength += mono.count
+                guard state.head < state.pending.count else {
+                    return state.end == nil ? nil : .some(nil)
                 }
-                defer { state.waiter = nil }
-                return state.waiter
+                // Take at least one buffer, then more at the same rate while they fit.
+                let sampleRate = state.pending[state.head].sampleRate
+                var samples = state.pending[state.head].channels[0]
+                state.head += 1
+                while state.head < state.pending.count,
+                    state.pending[state.head].sampleRate == sampleRate,
+                    samples.count + state.pending[state.head].frameCount <= maximumLength
+                {
+                    samples += state.pending[state.head].channels[0]
+                    state.head += 1
+                }
+                state.compact()
+                return AudioSamples(samples, sampleRate: sampleRate)
             }
-            waiter?.resume()
-        }
-
-        /// Ends the audio. The first end is the one that counts.
-        func close(with end: Result<Void, SpeechSynthesisError>) {
-            let waiter = state.withLock { state -> CheckedContinuation<Void, Never>? in
-                if state.end == nil { state.end = end }
-                defer { state.waiter = nil }
-                return state.waiter
-            }
-            waiter?.resume()
-        }
-
-        /// Waits for audio and returns what has arrived, up to a maximum length.
-        ///
-        /// - Returns: A piece of audio, `nil` after the end, or the error that ended the audio.
-        func next(maximumLength: Int) async -> Result<AudioSamples?, SpeechSynthesisError> {
-            while true {
-                let result = state.withLock { state -> Result<AudioSamples?, SpeechSynthesisError>? in
-                    if case .failure(let error) = state.end { return .failure(error) }
-                    if let sampleRate = state.sampleRate, !state.pending.isEmpty {
-                        var samples: [Float] = []
-                        samples.reserveCapacity(min(state.pendingLength, maximumLength))
-                        var taken = 0
-                        // Take at least one buffer, then more while they fit.
-                        repeat {
-                            samples += state.pending[taken]
-                            taken += 1
-                        } while taken < state.pending.count
-                            && samples.count + state.pending[taken].count <= maximumLength
-                        state.pending.removeFirst(taken)
-                        state.pendingLength -= samples.count
-                        return .success(AudioSamples(samples, sampleRate: sampleRate))
+            if let piece { return piece }
+            await withCheckedContinuation { continuation in
+                let isReady = state.withLock { state in
+                    if state.head == state.pending.count, state.end == nil {
+                        state.waiters.append(continuation)
+                        return false
                     }
-                    return state.end == nil ? nil : .success(nil)
+                    return true
                 }
-                if let result { return result }
-                await withCheckedContinuation { continuation in
-                    let isReady = state.withLock { state in
-                        if state.pending.isEmpty, state.end == nil {
-                            state.waiter = continuation
-                            return false
-                        }
-                        return true
-                    }
-                    if isReady { continuation.resume() }
-                }
+                if isReady { continuation.resume() }
             }
         }
+    }
 
-        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-            close(with: .success(()))
-        }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        close(with: .finished)
+    }
 
-        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-            close(with: .success(()))
-        }
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        close(with: .cancelled)
     }
 }

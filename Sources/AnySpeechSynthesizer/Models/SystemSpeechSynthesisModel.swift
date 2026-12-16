@@ -36,6 +36,8 @@ import AVFoundation
 /// The audio is mono, at the voice's own sample rate.
 /// On macOS 27, most voices give 22.05 kHz, and the Eloquence voices, such as Eddy, give 16 kHz.
 /// Set ``SynthesisOptions/sampleRate`` when you need one rate for every voice.
+/// An SSML text that names two voices with different rates gives audio at the rate of the first;
+/// the synthesizer resamples the rest.
 ///
 /// ## Options
 ///
@@ -47,7 +49,11 @@ import AVFoundation
 /// - **Pitch.** ``SynthesisOptions/pitch`` is the utterance's pitch multiplier, limited to the range from 0.5 through 2.
 /// - **Markup.** The model accepts plain text and SSML.
 ///   The system ignores an utterance's rate and pitch for SSML,
-///   so with SSML these two options are an error; use the `<prosody>` element.
+///   so with SSML these two options are an error, also as custom options; use the `<prosody>` element.
+///   A voice that an SSML text names in a `<voice>` element is the system's business.
+///   On macOS 27, the system finds such a voice by its identifier, and not by a name such as Eddy.
+///   For a value that it does not find, the system speaks with another voice and reports no error.
+///   An unknown voice is an error only for the voice that you pass to the synthesizer.
 ///
 /// ## The main thread
 ///
@@ -86,31 +92,25 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
         /// The utterance's rate, from `AVSpeechUtteranceMinimumSpeechRate` through `AVSpeechUtteranceMaximumSpeechRate`.
         ///
         /// When this is set, the model uses it and ignores ``SynthesisOptions/rate``.
+        /// A value outside the range, or one that is not finite, is an error of the kind
+        /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
         public var rate: Float?
 
         /// The utterance's pitch multiplier, from 0.5 through 2.
         ///
         /// When this is set, the model uses it and ignores ``SynthesisOptions/pitch``.
+        /// A value outside the range, or one that is not finite, is an error of the kind
+        /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
         public var pitchMultiplier: Float?
-
-        /// Whether the user's settings for assistive technology replace the utterance's settings.
-        public var prefersAssistiveTechnologySettings: Bool?
 
         /// Creates custom options.
         ///
         /// - Parameters:
         ///   - rate: The utterance's rate.
         ///   - pitchMultiplier: The utterance's pitch multiplier.
-        ///   - prefersAssistiveTechnologySettings: Whether the user's settings for assistive technology
-        ///     replace the utterance's settings.
-        public init(
-            rate: Float? = nil,
-            pitchMultiplier: Float? = nil,
-            prefersAssistiveTechnologySettings: Bool? = nil
-        ) {
+        public init(rate: Float? = nil, pitchMultiplier: Float? = nil) {
             self.rate = rate
             self.pitchMultiplier = pitchMultiplier
-            self.prefersAssistiveTechnologySettings = prefersAssistiveTechnologySettings
         }
     }
 
@@ -134,19 +134,47 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
 
     /// Makes an executor that speaks one text with a new `AVSpeechSynthesizer`.
     ///
+    /// The method checks the request as the synthesizer does,
+    /// so a direct call gets the same errors for an empty text, unsupported markup, and options out of range.
+    ///
     /// - Throws: A ``SpeechSynthesisError`` of the kind
+    ///   ``SpeechSynthesisError/Kind/unavailableModel`` when the system has no voice,
     ///   ``SpeechSynthesisError/Kind/voiceNotFound`` for a voice that is not installed,
     ///   ``SpeechSynthesisError/Kind/unsupportedLanguage`` for a language with no voice,
     ///   ``SpeechSynthesisError/Kind/invalidText`` for SSML that the system cannot read,
     ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a rate or a pitch with SSML.
     public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
-        SystemSpeechExecutor(utterance: try Self.utterance(for: request))
+        try request.validate(for: capabilities)
+        try Self.checkVoices(count: AVSpeechSynthesisVoice.speechVoices().count)
+        return SystemSpeechExecutor(utterance: try Self.utterance(for: request))
+    }
+
+    /// Refuses to speak when the system has no voice installed.
+    static func checkVoices(count: Int) throws {
+        guard count > 0 else {
+            throw SpeechSynthesisError.unavailableModel("The system has no voice installed.")
+        }
     }
 
     /// Makes the utterance for a request, with its voice and its settings.
     static func utterance(for request: SpeechSynthesisRequest) throws -> AVSpeechUtterance {
         let options = request.options
         let custom = options[custom: SystemSpeechSynthesisModel.self]
+        if let rate = custom?.rate {
+            guard (AVSpeechUtteranceMinimumSpeechRate ... AVSpeechUtteranceMaximumSpeechRate).contains(rate) else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The utterance's rate must be from \(AVSpeechUtteranceMinimumSpeechRate) "
+                        + "through \(AVSpeechUtteranceMaximumSpeechRate); it is \(rate)."
+                )
+            }
+        }
+        if let pitch = custom?.pitchMultiplier {
+            guard (0.5 ... 2).contains(pitch) else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The utterance's pitch multiplier must be from 0.5 through 2; it is \(pitch)."
+                )
+            }
+        }
         let rate = custom?.rate ?? options.rate.map { Self.utteranceRate(forSpeed: $0) }
         let pitch = custom?.pitchMultiplier ?? options.pitch.map { Float(min(max($0, 0.5), 2)) }
 
@@ -162,8 +190,12 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
                 throw SpeechSynthesisError.invalidText("The system cannot read the text as SSML.")
             }
             utterance = parsed
-        default:
+        case .plain:
             utterance = AVSpeechUtterance(string: request.text.string)
+        default:
+            throw SpeechSynthesisError.unsupportedMarkup(
+                "The system model does not accept \(request.text.markup.rawValue) markup. It accepts: plain, ssml."
+            )
         }
 
         if let voice = request.voice {
@@ -180,13 +212,8 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
             utterance.voice = systemVoice
         }
 
-        if let rate {
-            utterance.rate = min(max(rate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
-        }
+        if let rate { utterance.rate = rate }
         if let pitch { utterance.pitchMultiplier = pitch }
-        if let prefers = custom?.prefersAssistiveTechnologySettings {
-            utterance.prefersAssistiveTechnologySettings = prefers
-        }
         // The package applies the volume, because the utterance's volume is not the same gain for every voice.
         utterance.volume = 1
         return utterance

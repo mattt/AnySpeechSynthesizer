@@ -4,16 +4,24 @@ import AVFoundation
 ///
 /// The pipeline applies the options that are the package's work,
 /// which are the volume and the sample rate, and counts the frames.
+/// It gives every piece of a run one sample rate:
+/// the rate of ``SynthesisOptions/sampleRate``, or the rate of the executor's first piece.
+/// A piece at another rate is resampled, so a run whose engine changes its rate keeps one format.
 struct SynthesisPipeline {
     let model: any SpeechSynthesisModel
     let request: SpeechSynthesisRequest
 
     private var executor: (any SpeechSynthesisExecutor)?
+    private var isStarted = false
     private var isFinished = false
-    /// The rate and channel count of the executor's first piece, which every later piece must have.
-    private var source: (sampleRate: Double, channelCount: Int)?
-    private var format: AVAudioFormat?
+    /// Whether the executor has returned its last piece.
+    private var inputIsEnded = false
+    /// The sample rate and channel count of every piece that the run returns.
+    private var output: (sampleRate: Double, channelCount: Int)?
+    /// The resampler for the executor's current rate, when that is not the output's rate.
     private var resampler: StreamResampler?
+    /// A piece at a new rate, which waits until the resampler for the old rate is empty.
+    private var held: AudioSamples?
     private var position: AVAudioFramePosition = 0
 
     init(model: any SpeechSynthesisModel, request: SpeechSynthesisRequest) {
@@ -25,33 +33,57 @@ struct SynthesisPipeline {
     mutating func next(isolation actor: isolated (any Actor)?) async throws -> SynthesizedAudio? {
         guard !isFinished else { return nil }
         do {
-            if executor == nil {
+            if !isStarted {
+                isStarted = true
                 try Task.checkCancellation()
-                try Self.check(request, for: model)
+                try request.validate(for: model.capabilities)
                 executor = try await model.makeExecutor(for: request)
             }
-            while let executor {
+            while true {
                 try Task.checkCancellation()
-                let samples = try await executor.next()
-                // An executor can return from a long call after the task was cancelled.
-                try Task.checkCancellation()
-                guard let samples else {
+                if let resampler {
+                    if let samples = try resampler.pull() {
+                        return emit(samples)
+                    }
+                    if resampler.isEnded { self.resampler = nil }
+                }
+                if let piece = held, resampler == nil {
+                    held = nil
+                    if let audio = try accept(piece) { return audio }
+                    continue
+                }
+                if inputIsEnded {
+                    guard resampler == nil else { continue }
                     finish()
-                    let tail = try resampler?.finish()
-                    resampler = nil
-                    if let tail, let audio = try emit(tail) { return audio }
                     guard position > 0 else {
                         throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
                     }
                     return nil
                 }
-                if let audio = try emit(try convert(samples)) { return audio }
+                guard let executor else { return nil }
+                let samples = try await executor.next()
+                // An executor can return from a long call after the task was cancelled.
+                try Task.checkCancellation()
+                guard let samples else {
+                    inputIsEnded = true
+                    // Release the executor now, so that the engine frees its resources.
+                    self.executor = nil
+                    resampler?.finishInput()
+                    continue
+                }
+                try check(samples)
+                guard samples.frameCount > 0 else { continue }
+                if let resampler, resampler.inputRate != samples.sampleRate {
+                    // The engine changed its rate. Empty the resampler for the old rate first.
+                    resampler.finishInput()
+                    held = samples
+                    continue
+                }
+                if let audio = try accept(samples) { return audio }
             }
-            return nil
         } catch {
             // A failure is the end of the run.
             finish()
-            resampler = nil
             throw error
         }
     }
@@ -60,74 +92,80 @@ struct SynthesisPipeline {
     private mutating func finish() {
         isFinished = true
         executor = nil
+        resampler = nil
+        held = nil
     }
 
-    /// Wraps samples in a buffer at the stream's position, or returns `nil` for no frames.
-    private mutating func emit(_ samples: AudioSamples?) throws -> SynthesizedAudio? {
-        guard let samples, samples.frameCount > 0, let format else { return nil }
-        let audio = SynthesizedAudio(
-            owning: try PCM.buffer(from: samples, format: format),
-            framePosition: position
-        )
+    /// Wraps samples in the output's format at the stream's position.
+    private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio {
+        let audio = SynthesizedAudio(samples: samples, framePosition: position)
         position += AVAudioFramePosition(samples.frameCount)
         return audio
     }
 
-    /// Checks a piece from the executor, then applies the volume and the sample rate.
-    private mutating func convert(_ samples: AudioSamples) throws -> AudioSamples? {
-        guard samples.hasEqualChannelLengths, samples.channelCount > 0 else {
-            throw SpeechSynthesisError.invalidResult(
-                "The model returned channels with \(samples.channels.map(\.count)) samples."
-            )
-        }
-        if let source {
-            guard source.sampleRate == samples.sampleRate, source.channelCount == samples.channelCount else {
+    /// Checks a piece from the executor, and sets the output's format from the first piece.
+    private mutating func check(_ samples: AudioSamples) throws {
+        // The format's initializer checks the rate and the channel count that the model gave.
+        _ = try PCM.floatFormat(
+            sampleRate: samples.sampleRate,
+            channelCount: samples.channelCount,
+            kind: .invalidResult
+        )
+        if let output {
+            guard output.channelCount == samples.channelCount else {
                 throw SpeechSynthesisError.invalidResult(
-                    "The model changed its audio from \(source.channelCount) channels at \(source.sampleRate) Hz "
-                        + "to \(samples.channelCount) channels at \(samples.sampleRate) Hz during one run."
+                    "The model changed its audio from \(output.channelCount) channels "
+                        + "to \(samples.channelCount) channels during one run."
                 )
             }
         } else {
-            let outputRate = request.options.sampleRate ?? samples.sampleRate
-            // The format's initializer checks the rate and the channel count that the model gave.
-            _ = try PCM.floatFormat(
-                sampleRate: samples.sampleRate,
-                channelCount: samples.channelCount,
-                kind: .invalidResult
-            )
-            format = try PCM.floatFormat(
-                sampleRate: outputRate,
-                channelCount: samples.channelCount,
-                kind: .unsupportedConfiguration
-            )
-            if outputRate != samples.sampleRate {
-                resampler = try StreamResampler(
-                    from: samples.sampleRate,
-                    to: outputRate,
-                    channelCount: samples.channelCount
-                )
-            }
-            source = (samples.sampleRate, samples.channelCount)
+            output = (request.options.sampleRate ?? samples.sampleRate, samples.channelCount)
         }
-        guard samples.frameCount > 0 else { return nil }
-
-        var samples = samples
-        if let volume = request.options.volume, volume != 1 {
-            let gain = Float(volume)
-            samples.channels = samples.channels.map { channel in channel.map { $0 * gain } }
-        }
-        if let resampler {
-            return try resampler.convert(samples)
-        }
-        return samples
     }
 
-    /// Checks the parts of a request that do not depend on the model's voices.
+    /// Applies the volume, then returns the piece or gives it to the resampler.
     ///
-    /// The checks run before the model makes an executor, so a refused request costs nothing.
-    static func check(_ request: SpeechSynthesisRequest, for model: any SpeechSynthesisModel) throws {
-        let capabilities = model.capabilities
-        let text = request.text
+    /// - Returns: A piece at the output's rate, or `nil` when the resampler has the audio.
+    private mutating func accept(_ samples: AudioSamples) throws -> SynthesizedAudio? {
+        guard let output else { return nil }
+        var samples = samples
+        if let volume = request.options.volume, volume != 1 {
+            samples.scale(by: Float(volume))
+        }
+        guard samples.sampleRate != output.sampleRate else { return emit(samples) }
+        if resampler == nil {
+            resampler = try StreamResampler(
+                from: samples.sampleRate,
+                to: output.sampleRate,
+                channelCount: output.channelCount
+            )
+        }
+        try resampler?.feed(samples)
+        return nil
+    }
+}
+
+extension SpeechSynthesisRequest {
+    /// Checks the parts of the request that do not depend on a model's voices.
+    ///
+    /// The synthesizer calls this method before it asks a model for an executor,
+    /// so a refused request costs nothing.
+    /// A model whose `makeExecutor(for:)` can be called directly calls it too,
+    /// as ``SystemSpeechSynthesisModel`` does.
+    ///
+    /// The method checks that:
+    ///
+    /// - the model accepts the markup of the text;
+    /// - the text has a character that is not whitespace;
+    /// - ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch`` are finite and greater than 0,
+    ///   and the model applies them;
+    /// - ``SynthesisOptions/volume`` is from 0 through 1;
+    /// - ``SynthesisOptions/sampleRate`` is finite and at least 1.
+    ///
+    /// - Parameter capabilities: The capabilities of the model that receives the request.
+    /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``,
+    ///   ``SpeechSynthesisError/Kind/invalidText``, or ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
+    public func validate(for capabilities: SpeechSynthesisCapabilities) throws {
         guard capabilities.markup.contains(text.markup) else {
             let accepted = capabilities.markup.map(\.rawValue).sorted().joined(separator: ", ")
             throw SpeechSynthesisError.unsupportedMarkup(
@@ -138,7 +176,6 @@ struct SynthesisPipeline {
             throw SpeechSynthesisError.invalidText("The text is empty.")
         }
 
-        let options = request.options
         if let rate = options.rate {
             guard rate.isFinite, rate > 0 else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The rate must be greater than 0; it is \(rate).")

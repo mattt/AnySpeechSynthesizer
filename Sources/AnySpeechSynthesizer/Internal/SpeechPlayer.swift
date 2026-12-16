@@ -1,64 +1,202 @@
 import AVFoundation
+import Synchronization
 
-/// Plays a stream of speech through the default output device.
+/// What an audio output reports about the buffers that it was given.
+///
+/// The output's callbacks run on the audio system's threads, and the player reads the record from its task.
+final class PlaybackRecord: Sendable {
+    private struct State {
+        var playedFrames = 0
+        var interruption: String?
+    }
+
+    private let state = Mutex(State())
+    private let wake: AsyncStream<Void>.Continuation
+
+    /// A stream with one element for each report, for the player to wait on.
+    let reports: AsyncStream<Void>
+
+    init() {
+        (reports, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+
+    /// The number of frames that the output has played.
+    var playedFrames: Int { state.withLock { $0.playedFrames } }
+
+    /// The reason for which the output stopped by itself, or `nil` while it runs.
+    var interruption: String? { state.withLock { $0.interruption } }
+
+    /// Reports that the output device has played some frames.
+    func played(frameCount: Int) {
+        state.withLock { $0.playedFrames += frameCount }
+        wake.yield()
+    }
+
+    /// Reports that the output stopped by itself. The first reason is the one that counts.
+    func interrupted(_ reason: String) {
+        state.withLock { state in
+            if state.interruption == nil { state.interruption = reason }
+        }
+        wake.yield()
+    }
+}
+
+/// An audio output that plays buffers in order.
+///
+/// The player uses an output from one task. Tests give the player an output that they control.
+protocol SpeechOutput: SendableMetatype {
+    /// Starts the output for buffers of one format.
+    ///
+    /// - Parameter record: Where the output reports played frames and an interruption.
+    mutating func start(format: AVAudioFormat, record: PlaybackRecord) throws
+
+    /// Queues a buffer after those that are queued already.
+    mutating func schedule(_ buffer: AVAudioPCMBuffer)
+
+    /// Stops the output and discards the buffers that have not played.
+    mutating func stop()
+
+    /// Whether the output still plays. An output that stopped by itself returns `false`.
+    ///
+    /// A player can call back for a buffer that it discards when its engine stops.
+    /// The player reads this property after the last report,
+    /// so such a callback does not count as speech that played.
+    var isRunning: Bool { get }
+}
+
+/// Plays a stream of speech through an audio output.
 enum SpeechPlayer {
-    /// The most audio that waits in the player, in seconds.
+    /// The most audio that waits in the output, in seconds.
     ///
     /// The player asks the stream for more only below this amount,
     /// so a model that makes audio on demand stays a little ahead of the playback and no further.
-    private static let lead = 2.0
+    static let lead = 2.0
 
     /// Plays every piece of a stream and returns when the last frame has played.
+    ///
+    /// - Throws: `CancellationError` when the task is cancelled,
+    ///   a ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/playbackInterrupted``
+    ///   when the output stops by itself, or the error of the stream.
     static func play(
         _ stream: SynthesisStream,
+        through output: consuming some SpeechOutput,
         isolation actor: isolated (any Actor)? = #isolation
     ) async throws {
-        let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
+        var output = output
+        let record = PlaybackRecord()
+        var reports = record.reports.makeAsyncIterator()
         var isStarted = false
-        defer {
-            if isStarted {
-                player.stop()
-                engine.stop()
-            }
-        }
+        var scheduledFrames = 0
 
-        // Each buffer reports its frames here when the output device has played them.
-        let (played, report) = AsyncStream<AVAudioFrameCount>.makeStream()
-        var events = played.makeAsyncIterator()
-        var scheduled = 0.0
-        var finished = 0.0
-
-        var iterator = stream.makeAsyncIterator()
-        while let audio = try await iterator.next(isolation: actor) {
-            let sampleRate = audio.buffer.format.sampleRate
-            if !isStarted {
-                engine.attach(player)
-                engine.connect(player, to: engine.mainMixerNode, format: audio.buffer.format)
-                do {
-                    try engine.start()
-                } catch {
-                    throw SpeechSynthesisError.backendFailure(underlying: error)
+        /// Waits until the output has played up to a number of frames behind what is scheduled.
+        func wait(untilBehindBy allowance: Int) async throws {
+            while true {
+                try Task.checkCancellation()
+                if let reason = record.interruption {
+                    throw SpeechSynthesisError.playbackInterrupted(reason)
                 }
-                isStarted = true
-                player.play()
+                guard scheduledFrames - record.playedFrames > allowance else { return }
+                // The reports end early only when the task is cancelled.
+                guard await reports.next(isolation: actor) != nil else {
+                    throw CancellationError()
+                }
             }
-            let frames = audio.buffer.frameLength
-            player.scheduleBuffer(audio.buffer, completionCallbackType: .dataPlayedBack) { _ in
-                report.yield(frames)
-            }
-            scheduled += Double(frames)
-            while (scheduled - finished) / sampleRate > lead {
-                // The events end early only when the task is cancelled.
-                guard let frames = await events.next(isolation: actor) else { break }
-                finished += Double(frames)
-            }
-            try Task.checkCancellation()
         }
-        while finished < scheduled {
-            guard let frames = await events.next(isolation: actor) else { break }
-            finished += Double(frames)
+
+        do {
+            var iterator = stream.makeAsyncIterator()
+            while let audio = try await iterator.next(isolation: actor) {
+                let buffer = audio.makeBuffer()
+                if !isStarted {
+                    try output.start(format: buffer.format, record: record)
+                    isStarted = true
+                }
+                // Do not schedule audio on an output that has stopped.
+                try await wait(untilBehindBy: .max)
+                output.schedule(buffer)
+                scheduledFrames += audio.samples.frameCount
+                try await wait(untilBehindBy: Int(lead * audio.samples.sampleRate))
+            }
+            try await wait(untilBehindBy: 0)
+            if isStarted, !output.isRunning {
+                throw SpeechSynthesisError.playbackInterrupted(
+                    record.interruption ?? "The audio output stopped while the speech played."
+                )
+            }
+        } catch {
+            if isStarted { output.stop() }
+            throw error
         }
-        try Task.checkCancellation()
+        if isStarted { output.stop() }
+    }
+}
+
+/// The default audio output: an `AVAudioEngine` with one player node.
+///
+/// The engine stops itself when the output device changes its format, such as on a route change.
+/// The output reports that as an interruption, and ``isRunning`` is then `false`.
+final class EngineSpeechOutput: SpeechOutput {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private var record: PlaybackRecord?
+    private var observers: [any NSObjectProtocol] = []
+
+    var isRunning: Bool { engine.isRunning }
+
+    func start(format: AVAudioFormat, record: PlaybackRecord) throws {
+        self.record = record
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        observers.append(
+            NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { _ in
+                record.interrupted("The audio output changed while the speech played.")
+            }
+        )
+        #if os(iOS)
+            observers.append(
+                NotificationCenter.default.addObserver(
+                    forName: AVAudioSession.interruptionNotification,
+                    object: nil,
+                    queue: nil
+                ) { notification in
+                    let value = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    if value == AVAudioSession.InterruptionType.began.rawValue {
+                        record.interrupted("The audio session was interrupted while the speech played.")
+                    }
+                }
+            )
+        #endif
+        do {
+            try engine.start()
+        } catch {
+            removeObservers()
+            throw SpeechSynthesisError.backendFailure(underlying: error)
+        }
+        player.play()
+    }
+
+    func schedule(_ buffer: AVAudioPCMBuffer) {
+        guard let record else { return }
+        let frameCount = Int(buffer.frameLength)
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            record.played(frameCount: frameCount)
+        }
+    }
+
+    func stop() {
+        removeObservers()
+        player.stop()
+        engine.stop()
+    }
+
+    private func removeObservers() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers = []
     }
 }

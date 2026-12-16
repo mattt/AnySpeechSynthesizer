@@ -29,9 +29,15 @@ public final class AssetInstallationRequest: NSObject, ProgressReporting, Sendab
     ///
     /// - Throws: The error of the operation, which the request does not change,
     ///   or `CancellationError`.
+    ///   A `URLError` with the code `cancelled` in a cancelled task becomes `CancellationError`,
+    ///   as in AnySpeechRecognizer.
     public func downloadAndInstall() async throws {
         try Task.checkCancellation()
-        try await install()
+        do {
+            try await install()
+        } catch let error as URLError where error.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        }
         try Task.checkCancellation()
     }
 }

@@ -15,6 +15,7 @@ import AVFoundation
 ///
 /// To stop early, stop iterating or cancel the task.
 /// A cancelled stream throws `CancellationError`.
+/// All the pieces of one stream have one sample rate and channel count.
 /// An error is the end of the stream: the iterator returns `nil` afterward.
 public struct SynthesisStream: AsyncSequence, Sendable {
     /// A piece of speech with its position in the whole.

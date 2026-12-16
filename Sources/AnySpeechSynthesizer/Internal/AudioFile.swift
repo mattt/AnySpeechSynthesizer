@@ -1,6 +1,6 @@
 import AVFoundation
 
-/// Creates audio files for writing.
+/// Checks destinations and creates audio files for writing.
 enum AudioFile {
     /// The path extensions of the file types that the synthesizer writes.
     static let writableExtensions: Set<String> = ["wav", "caf", "m4a"]
@@ -10,13 +10,21 @@ enum AudioFile {
     ///
     /// The location has its symbolic links resolved,
     /// so output through a link replaces the file that the link names and keeps the link.
+    /// The link and the file that it names must have the same extension,
+    /// because the extension that the caller wrote selects the file type.
     static func destination(_ url: URL) throws -> URL {
-        guard url.isFileURL, writableExtensions.contains(url.pathExtension.lowercased()) else {
+        let fileExtension = url.pathExtension.lowercased()
+        guard url.isFileURL, writableExtensions.contains(fileExtension) else {
             throw SpeechSynthesisError.unsupportedConfiguration(
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
         let location = url.resolvingSymlinksInPath().standardizedFileURL
+        guard location.pathExtension.lowercased() == fileExtension else {
+            throw SpeechSynthesisError.unsupportedConfiguration(
+                "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
+            )
+        }
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: location.path, isDirectory: &isDirectory), isDirectory.boolValue {
             throw SpeechSynthesisError.unsupportedConfiguration("\(url.lastPathComponent) is a directory.")
@@ -28,6 +36,8 @@ enum AudioFile {
     ///
     /// WAV and CAF files hold Float32 samples, so they hold the synthesizer's output exactly.
     /// An M4A file holds AAC, which is smaller and not exact.
+    ///
+    /// - Throws: The error of `AVAudioFile`, unchanged.
     static func create(_ url: URL, format: AVAudioFormat) throws -> AVAudioFile {
         var settings: [String: Any] = [
             AVSampleRateKey: format.sampleRate,
@@ -43,24 +53,24 @@ enum AudioFile {
         default:
             settings[AVFormatIDKey] = kAudioFormatMPEG4AAC
         }
-        do {
-            return try AVAudioFile(
-                forWriting: url,
-                settings: settings,
-                commonFormat: .pcmFormatFloat32,
-                interleaved: false
-            )
-        } catch {
-            throw SpeechSynthesisError.backendFailure(underlying: error)
-        }
+        return try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
     }
 }
 
 /// An output file that is written next to its destination and moved there after success.
 ///
+/// The initializer reserves the temporary file, which is empty until the first write.
+/// The reservation shows, before a model does any work,
+/// that the destination's directory exists and can be written to.
 /// Until the move, the destination is not opened or changed,
 /// so a failure cannot damage a file that was there before.
-/// The type is the one in AnySoundIsolator, with this package's errors.
+///
+/// Errors from the file system and from `AVAudioFile` arrive unchanged.
 struct StagedAudioFile {
     /// The location that the finished file replaces.
     let destination: URL
@@ -69,46 +79,43 @@ struct StagedAudioFile {
     /// It is in the destination's directory, so the move stays on one volume and is atomic.
     /// It keeps the destination's extension, which selects the file type.
     let temporary: URL
-    private let file: AVAudioFile
+    private var file: AVAudioFile?
 
-    init(destination: URL, format: AVAudioFormat) throws {
+    /// Reserves an empty temporary file next to the destination.
+    ///
+    /// - Throws: The error of the file system, such as a `CocoaError` for a directory that does not exist.
+    init(destination: URL) throws {
         self.destination = destination
         let name = ".\(destination.deletingPathExtension().lastPathComponent).\(UUID().uuidString)"
         self.temporary = destination.deletingLastPathComponent()
             .appending(path: name)
             .appendingPathExtension(destination.pathExtension)
-        do {
-            self.file = try AudioFile.create(temporary, format: format)
-        } catch {
-            // A failed creation can leave an empty file.
-            try? FileManager.default.removeItem(at: temporary)
-            throw error
-        }
+        try Data().write(to: temporary, options: .withoutOverwriting)
     }
 
-    func write(_ buffer: AVAudioPCMBuffer) throws {
-        do {
-            try file.write(from: buffer)
-        } catch {
-            throw SpeechSynthesisError.backendFailure(underlying: error)
+    /// Writes a buffer. The first write gives the file its format.
+    mutating func write(_ buffer: AVAudioPCMBuffer) throws {
+        if file == nil {
+            file = try AudioFile.create(temporary, format: buffer.format)
         }
+        try file?.write(from: buffer)
     }
 
     /// Closes the file and moves it to its destination, which replaces a file that is there.
     ///
     /// The file is closed first, so that its header is written.
+    ///
+    /// - Throws: A `POSIXError` when the move fails.
     func replaceDestination() throws {
-        file.close()
+        file?.close()
         guard rename(temporary.path, destination.path) == 0 else {
-            throw SpeechSynthesisError.backendFailure(
-                underlying: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            )
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
 
     /// Closes and removes the temporary file. The destination does not change.
     func discard() {
-        file.close()
+        file?.close()
         try? FileManager.default.removeItem(at: temporary)
     }
 }

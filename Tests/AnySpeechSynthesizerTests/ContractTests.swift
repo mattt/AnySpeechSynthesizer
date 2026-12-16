@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySpeechSynthesizer
@@ -12,25 +13,22 @@ struct ContractTests {
         let pieces = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: "Hello."))
 
         #expect(pieces.map(\.framePosition) == [0, 1_000, 2_000])
-        #expect(pieces.flatMap { TestAudio.channels($0.buffer)[0] } == model.samples)
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
         for piece in pieces {
-            let format = piece.buffer.format
-            #expect(format.sampleRate == 24_000)
-            #expect(format.channelCount == 1)
-            #expect(format.commonFormat == .pcmFormatFloat32)
-            #expect(!format.isInterleaved)
+            #expect(piece.samples.sampleRate == 24_000)
+            #expect(piece.samples.channelCount == 1)
         }
         #expect(pieces[0].duration == 1_000.0 / 24_000.0)
     }
 
-    @Test func oneBufferHoldsAllOfTheSpeech() async throws {
+    @Test func oneValueHoldsAllOfTheSpeech() async throws {
         let model = FakeModel()
         let audio = try await SpeechSynthesizer(model: model).synthesize("Hello.")
         #expect(audio.framePosition == 0)
-        #expect(TestAudio.channels(audio.buffer) == [model.samples])
+        #expect(audio.samples.channels == [model.samples])
     }
 
-    @Test func fileAndBufferAskForTheWholeAndAStreamDoesNot() async throws {
+    @Test func aFileAndOneValueAskForTheWholeAndAStreamDoesNot() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         let model = FakeModel()
@@ -63,7 +61,7 @@ struct ContractTests {
         let model = FakeModel()
         let audio = try await SpeechSynthesizer(model: model)
             .synthesize("Hello.", options: SynthesisOptions(volume: 0.25))
-        #expect(TestAudio.channels(audio.buffer)[0] == model.samples.map { $0 * 0.25 })
+        #expect(audio.samples.channels[0] == model.samples.map { $0 * 0.25 })
     }
 
     @Test func sampleRateOptionResamplesTheAudio() async throws {
@@ -71,9 +69,9 @@ struct ContractTests {
         let pieces = try await TestAudio.collect(
             SpeechSynthesizer(model: model).streamSynthesis(of: "Hello.", options: SynthesisOptions(sampleRate: 48_000))
         )
-        let samples = pieces.flatMap { TestAudio.channels($0.buffer)[0] }
+        let samples = pieces.flatMap { $0.samples.channels[0] }
 
-        #expect(pieces.allSatisfy { $0.buffer.format.sampleRate == 48_000 })
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == 48_000 })
         // One second of input is one second of output.
         #expect(abs(samples.count - 48_000) <= 2)
         // The tone keeps its level; this is not a check of the resampler's quality.
@@ -82,7 +80,7 @@ struct ContractTests {
         var position: AVAudioFramePosition = 0
         for piece in pieces {
             #expect(piece.framePosition == position)
-            position += AVAudioFramePosition(piece.buffer.frameLength)
+            position += AVAudioFramePosition(piece.samples.frameCount)
         }
     }
 
@@ -177,13 +175,56 @@ struct ContractTests {
         }
     }
 
-    @Test func aChangeOfFormatDuringOneRunIsAnError() async throws {
+    @Test func aChangeOfSampleRateDuringOneRunIsResampled() async throws {
+        // A system voice can change the rate in one run, when an SSML text names two voices.
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000, sampleRate: 24_000)
+        model.pieces.append(AudioSamples(TestAudio.tone(frameCount: 4_800, sampleRate: 48_000), sampleRate: 48_000))
+        model.pieces.append(AudioSamples(TestAudio.tone(frameCount: 1_000, sampleRate: 24_000), sampleRate: 24_000))
+        let synthesizer = SpeechSynthesizer(model: model)
+
+        // Without the option, the audio has the rate of the first piece.
+        var pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "Hello."))
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == 24_000 })
+        var frameCount = pieces.reduce(0) { $0 + $1.samples.frameCount }
+        // 4,800 frames at 48 kHz are 2,400 frames at 24 kHz.
+        #expect(abs(frameCount - 6_400) <= 2)
+        #expect(pieces.map(\.framePosition) == positions(of: pieces))
+        // The pieces at the output's rate are not changed.
+        #expect(pieces.prefix(3).flatMap { $0.samples.channels[0] } == Array(model.samples.prefix(3_000)))
+        #expect(pieces.last?.samples == model.pieces.last)
+
+        // With the option, every piece has the rate of the option.
+        let options = SynthesisOptions(sampleRate: 48_000)
+        pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "Hello.", options: options))
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == 48_000 })
+        frameCount = pieces.reduce(0) { $0 + $1.samples.frameCount }
+        #expect(abs(frameCount - 12_800) <= 4)
+        #expect(pieces.map(\.framePosition) == positions(of: pieces))
+        #expect(pieces.contains { $0.samples == model.pieces[3] })
+    }
+
+    /// The position that each piece has when the pieces are consecutive.
+    func positions(of pieces: [SynthesizedAudio]) -> [AVAudioFramePosition] {
+        var position: AVAudioFramePosition = 0
+        return pieces.map { piece in
+            defer { position += AVAudioFramePosition(piece.samples.frameCount) }
+            return position
+        }
+    }
+
+    @Test func audioThatTheSynthesizerCannotUseIsAnError() async throws {
         var model = FakeModel()
-        model.pieces.append(AudioSamples(TestAudio.tone(frameCount: 100, sampleRate: 48_000), sampleRate: 48_000))
+        model.pieces.append(try AudioSamples(channels: [[0.1], [0.2]], sampleRate: 24_000))
         await expectError(.invalidResult) {
             _ = try await SpeechSynthesizer(model: model).synthesize("Hello.")
         }
-        model.pieces = [AudioSamples([0.1, 0.2], sampleRate: -1)]
+        for sampleRate in [-1, 0, .nan, .infinity] {
+            model.pieces = [AudioSamples([0.1, 0.2], sampleRate: sampleRate)]
+            await expectError(.invalidResult) {
+                _ = try await SpeechSynthesizer(model: model).synthesize("Hello.")
+            }
+        }
+        model.pieces = [try AudioSamples(channels: [], sampleRate: 24_000)]
         await expectError(.invalidResult) {
             _ = try await SpeechSynthesizer(model: model).synthesize("Hello.")
         }
@@ -249,18 +290,64 @@ struct ContractTests {
         #expect(try await synthesizer.voices().map(\.name) == ["one", "Two"])
     }
 
-    @Test func anInstallationRequestRunsItsOperationOnce() async throws {
+    @Test func anInstallationRequestRunsItsOperationOnceForEachCall() async throws {
         let progress = Progress(totalUnitCount: 10)
+        let calls = Mutex(0)
         let request = AssetInstallationRequest(progress: progress) {
+            calls.withLock { $0 += 1 }
             progress.completedUnitCount = 10
         }
+        // Creating the request does not start the installation.
+        #expect(calls.withLock { $0 } == 0)
         #expect(request.progress.completedUnitCount == 0)
         try await request.downloadAndInstall()
+        #expect(calls.withLock { $0 } == 1)
         #expect(request.progress.completedUnitCount == 10)
 
         let failing = AssetInstallationRequest(progress: Progress()) { throw FakeEngineError() }
         await #expect(throws: FakeEngineError()) {
             try await failing.downloadAndInstall()
+        }
+    }
+
+    @Test func aCancelledDownloadIsACancellation() async throws {
+        // URLSession reports a cancelled task as a URLError.
+        let request = AssetInstallationRequest(progress: Progress()) {
+            withUnsafeCurrentTask { $0?.cancel() }
+            throw URLError(.cancelled)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await Task { try await request.downloadAndInstall() }.value
+        }
+        // The same error in a task that is not cancelled is the download's own failure.
+        let failing = AssetInstallationRequest(progress: Progress()) { throw URLError(.cancelled) }
+        await #expect(throws: URLError.self) {
+            try await failing.downloadAndInstall()
+        }
+    }
+
+    @Test func aModelStatesItsVoicesOnlyWhenItHasAList() async throws {
+        struct Unlisted: SpeechSynthesisModel {
+            func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+                try await FakeModel().makeExecutor(for: request)
+            }
+        }
+        #expect(try await SpeechSynthesizer(model: Unlisted()).voices().isEmpty)
+    }
+
+    @Test func aRequestChecksItselfForAModelsCapabilities() throws {
+        let plain = SpeechSynthesisCapabilities()
+        try SpeechSynthesisRequest(text: SpeechText("Hello.")).validate(for: plain)
+        #expect(throws: SpeechSynthesisError.self) {
+            try SpeechSynthesisRequest(text: SpeechText(" ")).validate(for: plain)
+        }
+        #expect(throws: SpeechSynthesisError.self) {
+            try SpeechSynthesisRequest(text: .ssml("<speak>Hello.</speak>")).validate(for: plain)
+        }
+        #expect(throws: SpeechSynthesisError.self) {
+            try SpeechSynthesisRequest(text: SpeechText("Hello."), options: SynthesisOptions(rate: 2)).validate(
+                for: plain
+            )
         }
     }
 }
@@ -286,9 +373,8 @@ struct ValueTests {
         #expect(same[custom: FakeModel.self] == nil)
     }
 
-    @Test func aStringLiteralIsPlainText() {
-        let text: SpeechText = "Hello."
-        #expect(text == SpeechText("Hello."))
+    @Test func textIsPlainUnlessItNamesItsMarkup() {
+        let text = SpeechText("Hello.")
         #expect(text.markup == .plain)
         #expect(SpeechText.ssml("<speak/>").markup == .ssml)
         #expect("\(text)" == "Hello.")
@@ -302,5 +388,62 @@ struct ValueTests {
         #expect(wrapped.kind == .backendFailure)
         #expect(wrapped.underlyingError is FakeEngineError)
         #expect(SpeechSynthesisError(kind: .missingAssets).message == "Missing assets")
+    }
+
+    @Test func channelsHaveOneLength() throws {
+        let stereo = try AudioSamples(channels: [[0.1, 0.2], [0.3, 0.4]], sampleRate: 48_000)
+        #expect(stereo.channelCount == 2)
+        #expect(stereo.frameCount == 2)
+        #expect(try AudioSamples(channels: [], sampleRate: 48_000).frameCount == 0)
+        #expect(throws: SpeechSynthesisError.self) {
+            try AudioSamples(channels: [[0.1, 0.2], [0.3]], sampleRate: 48_000)
+        }
+        do {
+            _ = try AudioSamples(channels: [[], [0.3]], sampleRate: 48_000)
+            Issue.record("Channels of different lengths were accepted.")
+        } catch let error as SpeechSynthesisError {
+            #expect(error.kind == .invalidResult)
+        }
+    }
+
+    @Test func synthesizedAudioDoesNotChangeWhenItsBufferDoes() throws {
+        let audio = SynthesizedAudio(samples: AudioSamples([0.1, 0.2, 0.3], sampleRate: 24_000), framePosition: 5)
+        let buffer = audio.makeBuffer()
+        #expect(buffer.format.sampleRate == 24_000)
+        #expect(buffer.format.channelCount == 1)
+        #expect(buffer.format.commonFormat == .pcmFormatFloat32)
+        #expect(!buffer.format.isInterleaved)
+        #expect(TestAudio.channels(buffer) == [[0.1, 0.2, 0.3]])
+
+        // The buffer is a copy that belongs to the caller.
+        let channel = try #require(buffer.floatChannelData)[0]
+        channel[0] = 9
+        buffer.frameLength = 1
+        #expect(audio.samples.channels == [[0.1, 0.2, 0.3]])
+        #expect(audio.duration == 3.0 / 24_000.0)
+        #expect(TestAudio.channels(audio.makeBuffer()) == [[0.1, 0.2, 0.3]])
+        #expect(
+            audio == SynthesizedAudio(samples: AudioSamples([0.1, 0.2, 0.3], sampleRate: 24_000), framePosition: 5)
+        )
+    }
+
+    @Test func aVoiceSupportsALanguageByItsParts() {
+        func voice(_ identifiers: String...) -> SpeechSynthesizer.Voice {
+            SpeechSynthesizer.Voice(id: "v", languages: identifiers.map { Locale.Language(identifier: $0) })
+        }
+        func language(_ identifier: String) -> Locale.Language { Locale.Language(identifier: identifier) }
+
+        #expect(voice("en-GB").supports(language("en")))
+        #expect(voice("en-GB").supports(language("en-GB")))
+        #expect(!voice("en-GB").supports(language("en-US")))
+        #expect(!voice("en-GB").supports(language("de")))
+        #expect(voice("en").supports(language("en")))
+        #expect(!voice("en").supports(language("en-GB")))
+        #expect(voice("zh-CN").supports(language("zh-Hans")))
+        #expect(!voice("zh-TW").supports(language("zh-Hans")))
+        #expect(voice("de-DE", "fr-FR").supports(language("fr")))
+        #expect(!voice().supports(language("en")))
+        // Equal identifiers are the only values that `contains` finds.
+        #expect(!voice("en-GB").languages.contains(language("en")))
     }
 }

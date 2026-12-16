@@ -4,7 +4,7 @@ import Foundation
 /// Turns text into speech, with a choice of engine.
 ///
 /// Create a synthesizer with a model, which is the engine that does the work,
-/// then ask for the speech as a file, one buffer, a stream of buffers, or playback:
+/// then ask for the speech as a file, one value, a stream of pieces, or playback:
 ///
 /// ```swift
 /// let synthesizer = SpeechSynthesizer()
@@ -19,10 +19,10 @@ import Foundation
 ///
 /// Every model gives audio with the same properties:
 ///
-/// - The samples are deinterleaved Float32.
+/// - The samples are Float32, with one array for each channel.
 /// - The sample rate and the channel count are the model's own,
 ///   unless ``SynthesisOptions/sampleRate`` names a rate. All the audio of one text has one format.
-/// - An empty text, an unknown voice, and unsupported markup are errors, and never silence.
+/// - An empty text, a voice that the model does not have, and unsupported markup are errors, and never silence.
 ///
 /// A synthesizer is a value with no state.
 /// You can use one synthesizer for many texts at the same time; each has its own executor.
@@ -75,9 +75,12 @@ public struct SpeechSynthesizer: Sendable {
     /// `wav` and `caf` hold Float32 samples and so hold the speech exactly;
     /// `m4a` holds AAC, which is smaller and is not exact.
     /// A destination cannot be a directory.
-    /// The synthesizer checks the destination and the text before the model does any work.
+    /// A destination that is a symbolic link must have the extension of the file that it names.
     ///
-    /// The synthesizer writes the speech to a temporary file in the destination's directory.
+    /// Before the model does any work, the synthesizer checks the destination and the text,
+    /// and creates an empty temporary file in the destination's directory.
+    /// A directory that does not exist, or that cannot be written to, is an error at that point.
+    /// The synthesizer writes the speech to the temporary file.
     /// When all the audio is written, it moves the temporary file to the destination,
     /// which replaces an existing file there.
     /// If synthesis fails or is cancelled before that,
@@ -92,7 +95,8 @@ public struct SpeechSynthesizer: Sendable {
     ///   - voice: The voice to speak with, or `nil` for the model's default voice.
     ///   - destination: The location for the speech.
     ///   - options: Options for this text, such as the rate and the volume.
-    /// - Throws: A ``SpeechSynthesisError``, an error from the model, or `CancellationError`.
+    /// - Throws: A ``SpeechSynthesisError``, an error from the model, `CancellationError`,
+    ///   or an error from the file system or `AVAudioFile`, which the synthesizer does not change.
     public func synthesize(
         _ text: SpeechText,
         voice: Voice? = nil,
@@ -100,19 +104,19 @@ public struct SpeechSynthesizer: Sendable {
         options: SynthesisOptions = SynthesisOptions()
     ) async throws {
         let location = try AudioFile.destination(destination)
-        let stream = stream(text, voice: voice, options: options, delivery: .whole)
-        var staged: StagedAudioFile?
+        // Check the request before the temporary file exists, so that a refused request creates nothing.
+        try SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: .whole)
+            .validate(for: model.capabilities)
+        try Task.checkCancellation()
+        var staged = try StagedAudioFile(destination: location)
         do {
-            for try await audio in stream {
-                if staged == nil {
-                    staged = try StagedAudioFile(destination: location, format: audio.buffer.format)
-                }
-                try staged?.write(audio.buffer)
+            for try await audio in stream(text, voice: voice, options: options, delivery: .whole) {
+                try staged.write(audio.makeBuffer())
             }
             try Task.checkCancellation()
-            try staged?.replaceDestination()
+            try staged.replaceDestination()
         } catch {
-            staged?.discard()
+            staged.discard()
             throw error
         }
     }
@@ -139,10 +143,10 @@ public struct SpeechSynthesizer: Sendable {
 
     // MARK: - One buffer
 
-    /// Speaks a text and returns all of the speech in one buffer.
+    /// Speaks a text and returns all of the speech in one value.
     ///
     /// Use this method for a short text.
-    /// The buffer holds the whole speech in memory:
+    /// The value holds the whole speech in memory:
     /// a minute at 48 kHz is 11.5 MB.
     /// For a long text, write a file or read a stream.
     ///
@@ -159,27 +163,22 @@ public struct SpeechSynthesizer: Sendable {
         voice: Voice? = nil,
         options: SynthesisOptions = SynthesisOptions()
     ) async throws -> SynthesizedAudio {
-        var format: AVAudioFormat?
         var samples: AudioSamples?
         for try await audio in stream(text, voice: voice, options: options, delivery: .whole) {
-            let piece = PCM.floatSamples(from: audio.buffer)
-            format = audio.buffer.format
             if samples == nil {
-                samples = piece
+                samples = audio.samples
             } else {
-                for channel in piece.channels.indices {
-                    samples?.channels[channel] += piece.channels[channel]
-                }
+                samples?.append(audio.samples)
             }
         }
         try Task.checkCancellation()
-        guard let format, let samples else {
+        guard let samples else {
             throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
         }
-        return SynthesizedAudio(owning: try PCM.buffer(from: samples, format: format), framePosition: 0)
+        return SynthesizedAudio(samples: samples, framePosition: 0)
     }
 
-    /// Speaks a plain text and returns all of the speech in one buffer.
+    /// Speaks a plain text and returns all of the speech in one value.
     ///
     /// - Parameters:
     ///   - text: The plain text to speak.
@@ -203,9 +202,17 @@ public struct SpeechSynthesizer: Sendable {
     ///
     /// ```swift
     /// for try await audio in synthesizer.streamSynthesis(of: chapter) {
-    ///     await player.scheduleBuffer(audio.buffer)
+    ///     enqueue(audio.makeBuffer())
     /// }
     /// ```
+    ///
+    /// To play the pieces on an `AVAudioPlayerNode`, schedule each buffer and do not wait for it:
+    /// call `scheduleBuffer(_:completionHandler:)` from a synchronous function.
+    /// The asynchronous form of that method returns after the buffer has played,
+    /// so a loop that awaits it leaves a gap between the pieces.
+    ///
+    /// Connect an `AVAudioPlayerNode` with the format of the first buffer, or set
+    /// ``SynthesisOptions/sampleRate`` so that you know the format before the stream starts.
     ///
     /// The method does no work and throws no error.
     /// The stream starts the model, and reports an error, when you iterate it.
@@ -247,8 +254,14 @@ public struct SpeechSynthesizer: Sendable {
     /// and it is the same for every model.
     /// To stop the speech, cancel the task; the method then throws `CancellationError`.
     ///
-    /// On iOS, the method uses the app's audio session and does not configure or activate it.
+    /// When the audio output stops by itself before the speech has played,
+    /// such as when the output device changes, the method stops and throws an error of the kind
+    /// ``SpeechSynthesisError/Kind/playbackInterrupted``. It does not start the speech again.
+    ///
+    /// On iOS, the method uses the app's audio session and does not set its category.
     /// Set a category that plays audio, such as `playback`, before you call the method.
+    /// Starting the audio engine can activate the session.
+    /// An interruption of the session, such as a telephone call, ends the method with the same error.
     ///
     /// For control of the playback, such as a pause or another output device,
     /// schedule the buffers of a stream on your own player.
@@ -263,7 +276,10 @@ public struct SpeechSynthesizer: Sendable {
         voice: Voice? = nil,
         options: SynthesisOptions = SynthesisOptions()
     ) async throws {
-        try await SpeechPlayer.play(streamSynthesis(of: text, voice: voice, options: options))
+        try await SpeechPlayer.play(
+            streamSynthesis(of: text, voice: voice, options: options),
+            through: EngineSpeechOutput()
+        )
     }
 
     /// Speaks a plain text through the default audio output, and returns when the speech has played.

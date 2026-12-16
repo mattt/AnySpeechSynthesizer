@@ -46,16 +46,26 @@ public protocol SpeechSynthesisModel: Sendable {
     /// Returns the voices that the model can speak with.
     ///
     /// A model returns its voices whether or not its assets are installed, if it can.
+    /// The default implementation returns an empty array,
+    /// for a model that cannot list its voices, such as a hosted service with no list.
+    /// A caller of such a model creates a voice from its identifier.
     ///
     /// - Throws: An error when the model cannot list its voices, such as a service that is not reachable.
     func voices() async throws -> [SpeechSynthesizer.Voice]
 
     /// Makes an executor that speaks one text.
     ///
-    /// The synthesizer checks the request before it calls this method:
+    /// The synthesizer checks the request with ``SpeechSynthesisRequest/validate(for:)``
+    /// before it calls this method:
     /// the text is not empty, the model accepts its markup,
     /// and the model supports the options that are set.
-    /// The model checks the voice, the language, and its own custom options.
+    /// The model checks the voice, the language, and its own custom options,
+    /// and it refuses a combination that it cannot apply,
+    /// such as an option that works only for one markup or one delivery.
+    ///
+    /// When a request has no voice, the model uses its default voice for ``SynthesisOptions/language``.
+    /// When the request has no language either, the model uses its own default voice.
+    /// When a request has a voice, the voice decides, and the language is information about the text.
     ///
     /// The executor does not apply ``SynthesisOptions/volume`` or ``SynthesisOptions/sampleRate``;
     /// the synthesizer applies them to the audio that the executor returns.
@@ -75,6 +85,9 @@ extension SpeechSynthesisModel {
 
     /// Returns `nil`, for a model that needs no assets.
     public func assetInstallationRequest() async throws -> AssetInstallationRequest? { nil }
+
+    /// Returns an empty array, for a model that cannot list its voices.
+    public func voices() async throws -> [SpeechSynthesizer.Voice] { [] }
 
     /// Whether the model is ready to synthesize speech.
     public var isAvailable: Bool {
@@ -176,8 +189,12 @@ public struct SpeechSynthesisRequest: Sendable, Equatable {
 
 /// A type that speaks one text and returns the audio in pieces.
 ///
-/// The synthesizer calls ``next()`` until it returns `nil`.
+/// The synthesizer calls ``next()`` until it returns `nil` or throws.
 /// The synthesizer's calls never overlap: it waits for one call to return before it makes the next.
+/// An executor that you write does not need to support overlapping calls.
+/// If you call an executor yourself, follow the same rule.
+/// The executor of this package's system model is safe to call from more than one task:
+/// every call returns, and the calls share the audio in an order that is not defined.
 ///
 /// The synthesizer pulls the audio, so an executor that makes audio on demand
 /// does no work that nobody waits for, and holds no audio that nobody has read.
@@ -189,8 +206,11 @@ public struct SpeechSynthesisRequest: Sendable, Equatable {
 /// Free the engine's resources in the executor's deinitializer,
 /// and check `Task.isCancelled` between the steps of a long call.
 ///
-/// Every piece of one run has the same sample rate and channel count.
+/// Every piece of one run has the same channel count.
 /// A piece can have any number of frames.
+/// An engine normally keeps one sample rate.
+/// When an engine changes its rate during a run, as the system does for SSML with two voices,
+/// the synthesizer resamples the later pieces to the rate of the first.
 public protocol SpeechSynthesisExecutor: Sendable {
     /// Returns the next piece of speech, or `nil` after the last piece.
     ///

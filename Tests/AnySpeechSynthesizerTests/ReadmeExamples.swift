@@ -2,13 +2,10 @@ import AVFoundation
 import AnySpeechSynthesizer
 import Foundation
 import Synchronization
+import Testing
 
 // The code of the README's usage examples, so that the compiler checks them.
 // Nothing calls these functions. When you change an example in the README, change it here too.
-
-private protocol ExamplePlayer {
-    func scheduleBuffer(_ buffer: AVAudioPCMBuffer) async
-}
 
 private func readmeFiles(chapter: String) async throws {
     let synthesizer = SpeechSynthesizer()
@@ -16,13 +13,21 @@ private func readmeFiles(chapter: String) async throws {
     try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.m4a"))
 
     let audio = try await synthesizer.synthesize("Hello, world.")
-    print(audio.duration, audio.buffer.format.sampleRate)
+    print(audio.duration, audio.samples.sampleRate)
 }
 
-private func readmeStream(synthesizer: SpeechSynthesizer, chapter: String, player: any ExamplePlayer) async throws {
+private func readmeStream(
+    synthesizer: SpeechSynthesizer,
+    chapter: String,
+    enqueue: (AVAudioPCMBuffer) -> Void
+) async throws {
     for try await audio in synthesizer.streamSynthesis(of: chapter) {
-        await player.scheduleBuffer(audio.buffer)
+        enqueue(audio.makeBuffer())
     }
+}
+
+private func readmeEnqueue(_ buffer: AVAudioPCMBuffer, on player: AVAudioPlayerNode) {
+    player.scheduleBuffer(buffer, completionHandler: nil)
 }
 
 private func readmePlayback(synthesizer: SpeechSynthesizer) async throws {
@@ -32,7 +37,7 @@ private func readmePlayback(synthesizer: SpeechSynthesizer) async throws {
 private func readmeVoices(synthesizer: SpeechSynthesizer) async throws {
     let voices = try await synthesizer.voices()
     let british = voices.first { voice in
-        voice.languages.contains(Locale.Language(identifier: "en-GB")) && !voice.traits.contains(.novelty)
+        voice.supports(Locale.Language(identifier: "en-GB")) && !voice.traits.contains(.novelty)
     }
     try await synthesizer.speak("Mind the gap.", voice: british)
 
@@ -57,10 +62,10 @@ private func readmeMarkup(synthesizer: SpeechSynthesizer) async throws {
 
 private func readmeModel() async throws {
     let synthesizer = SpeechSynthesizer(model: SystemSpeechSynthesisModel())
-    guard synthesizer.isAvailable else { return }
     if let request = try await synthesizer.assetInstallationRequest() {
         try await request.downloadAndInstall()
     }
+    guard synthesizer.isAvailable else { return }
 }
 
 private func readmeErrors(synthesizer: SpeechSynthesizer, text: String, voice: SpeechSynthesizer.Voice) async throws {
@@ -85,7 +90,10 @@ private struct ToneModel: SpeechSynthesisModel {
     }
 
     func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
-        ToneExecutor()
+        if let voice = request.voice, voice.id != "a4" {
+            throw SpeechSynthesisError.voiceNotFound("The model has no voice with the identifier \(voice.id).")
+        }
+        return ToneExecutor()
     }
 }
 
@@ -108,4 +116,19 @@ private final class ToneExecutor: SpeechSynthesisExecutor {
 private func readmeCustomModel() {
     let synthesizer = SpeechSynthesizer(model: ToneModel())
     _ = synthesizer
+}
+
+@Suite struct ReadmeExampleTests {
+    @Test func theToneModelSpeaksAndRefusesAVoiceThatItDoesNotHave() async throws {
+        let synthesizer = SpeechSynthesizer(model: ToneModel())
+        let audio = try await synthesizer.synthesize("Hello.")
+        #expect(audio.samples.frameCount == 24_000)
+        #expect(try await synthesizer.synthesize("Hello.", voice: .init(id: "a4")).samples == audio.samples)
+        do {
+            _ = try await synthesizer.synthesize("Hello.", voice: .init(id: "c5"))
+            Issue.record("No error was thrown.")
+        } catch let error as SpeechSynthesisError {
+            #expect(error.kind == .voiceNotFound)
+        }
+    }
 }

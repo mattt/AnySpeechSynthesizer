@@ -1,7 +1,7 @@
 /// Text to speak, with the markup that it is written in.
 ///
-/// Plain text needs no wrapper: a string literal is a `SpeechText`,
-/// and each method of ``SpeechSynthesizer`` also takes a `String`.
+/// Plain text needs no wrapper: each method of ``SpeechSynthesizer`` also takes a `String`,
+/// as the methods of AnyLanguageModel take a `String` or a `Prompt`.
 /// Use this type for text with markup:
 ///
 /// ```swift
@@ -11,7 +11,7 @@
 /// A model lists the markup that it accepts in ``SpeechSynthesisCapabilities/markup``.
 /// For markup that the model does not accept,
 /// the synthesizer throws an error of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``.
-/// A model never speaks markup aloud, and it never removes markup without an error.
+/// It does not remove the markup and speak the rest.
 public struct SpeechText: Sendable, Hashable {
     /// The syntax of the characters in a text.
     ///
@@ -29,9 +29,12 @@ public struct SpeechText: Sendable, Hashable {
             self.rawValue = rawValue
         }
 
-        /// No markup: every character is text to speak.
+        /// No markup: the string is text to speak, and the package gives it to the model unchanged.
         ///
-        /// A model whose own syntax could occur in plain text does not obey it there.
+        /// A model does not read plain text as SSML or as its own markup.
+        /// The system model speaks a tag in plain text as the characters of the tag.
+        /// A model that learned cues in ordinary text, such as a word in brackets,
+        /// can still act on them, because it has no way to tell them from text.
         public static let plain = Markup(rawValue: "plain")
 
         /// Speech Synthesis Markup Language, a W3C standard.
@@ -61,15 +64,6 @@ public struct SpeechText: Sendable, Hashable {
     /// - Parameter document: A document with a `<speak>` root element.
     public static func ssml(_ document: String) -> SpeechText {
         SpeechText(document, markup: .ssml)
-    }
-}
-
-extension SpeechText: ExpressibleByStringLiteral, ExpressibleByStringInterpolation {
-    /// Creates a plain text from a string literal.
-    ///
-    /// - Parameter value: The characters of the text.
-    public init(stringLiteral value: String) {
-        self.init(value)
     }
 }
 

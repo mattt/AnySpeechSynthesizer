@@ -75,15 +75,18 @@ enum PCM {
             }
         }
 
-        let sampleRate = buffer.format.sampleRate
+        // Every channel has `frameCount` samples, so the throwing initializer cannot fail.
+        func equal(_ channels: [[Float]]) -> AudioSamples? {
+            try? AudioSamples(channels: channels, sampleRate: buffer.format.sampleRate)
+        }
         if let data = buffer.floatChannelData {
-            return AudioSamples(channels: channels(data) { $0 }, sampleRate: sampleRate)
+            return equal(channels(data) { $0 })
         }
         if let data = buffer.int16ChannelData {
-            return AudioSamples(channels: channels(data) { Float($0) / 32_768 }, sampleRate: sampleRate)
+            return equal(channels(data) { Float($0) / 32_768 })
         }
         if let data = buffer.int32ChannelData {
-            return AudioSamples(channels: channels(data) { Float($0) / 2_147_483_648 }, sampleRate: sampleRate)
+            return equal(channels(data) { Float($0) / 2_147_483_648 })
         }
         return nil
     }
@@ -91,20 +94,16 @@ enum PCM {
     /// Copies the samples of a deinterleaved Float32 buffer that the package made.
     static func floatSamples(from buffer: AVAudioPCMBuffer) -> AudioSamples {
         samples(from: buffer)
-            ?? AudioSamples(
-                channels: Array(repeating: [], count: Int(buffer.format.channelCount)),
-                sampleRate: buffer.format.sampleRate
-            )
+            ?? AudioSamples(channelCount: Int(buffer.format.channelCount), sampleRate: buffer.format.sampleRate)
     }
 
     /// Makes a deinterleaved Float32 buffer that holds a copy of samples.
     static func buffer(from samples: AudioSamples, format: AVAudioFormat) throws -> AVAudioPCMBuffer {
         let frameCount = samples.frameCount
-        guard samples.hasEqualChannelLengths, frameCount <= Int(Int32.max),
-            samples.channelCount == Int(format.channelCount)
-        else {
+        guard frameCount <= Int(Int32.max), samples.channelCount == Int(format.channelCount) else {
             throw SpeechSynthesisError.invalidResult(
-                "The audio has channels with \(samples.channels.map(\.count)) samples."
+                "The audio has \(samples.channelCount) channels of \(frameCount) samples, "
+                    + "and the format has \(format.channelCount) channels."
             )
         }
         guard
@@ -114,7 +113,7 @@ enum PCM {
             ),
             let data = buffer.floatChannelData
         else {
-            throw SpeechSynthesisError.invalidAudio("An audio buffer could not be allocated.")
+            throw SpeechSynthesisError(kind: .backendFailure, message: "An audio buffer could not be allocated.")
         }
         for (channel, values) in samples.channels.enumerated() {
             values.withUnsafeBufferPointer { source in

@@ -1,12 +1,13 @@
 import Foundation
 
-/// An error in configuration, text, a voice, assets, audio, or a built-in model.
+/// An error in configuration, text, a voice, assets, playback, or a built-in model.
 ///
 /// The package throws this error for its own checks, with every model,
 /// and for a built-in model that fails.
 /// The synthesizer does not change the type of another error:
 ///
 /// - An error from your own model or executor is the error that it threw.
+/// - A file system error from writing a file is that error, such as `CocoaError` or `POSIXError`.
 /// - A network or file system error from an installation is that error.
 /// - Task cancellation throws `CancellationError`.
 ///
@@ -51,10 +52,10 @@ public struct SpeechSynthesisError: Error, Sendable, CustomStringConvertible, Lo
         public static let missingAssets = Kind("Missing assets")
         /// A downloaded model file does not match its expected size or digest.
         public static let assetVerificationFailed = Kind("Asset verification failed")
-        /// Audio cannot be converted or written.
-        public static let invalidAudio = Kind("Invalid audio")
         /// A model returned audio that is not consistent, or returned none.
         public static let invalidResult = Kind("Invalid result")
+        /// The audio output stopped before the speech had played.
+        public static let playbackInterrupted = Kind("Playback interrupted")
         /// A built-in model's engine or a system framework failed.
         public static let backendFailure = Kind("Backend failure")
     }
@@ -147,16 +148,16 @@ extension SpeechSynthesisError {
         SpeechSynthesisError(kind: .assetVerificationFailed, message: message)
     }
 
-    /// Audio cannot be converted or written.
-    /// - Parameter message: A description of the error.
-    public static func invalidAudio(_ message: String) -> SpeechSynthesisError {
-        SpeechSynthesisError(kind: .invalidAudio, message: message)
-    }
-
     /// A model returned audio that is not consistent, or returned none.
     /// - Parameter message: A description of the error.
     public static func invalidResult(_ message: String) -> SpeechSynthesisError {
         SpeechSynthesisError(kind: .invalidResult, message: message)
+    }
+
+    /// The audio output stopped before the speech had played.
+    /// - Parameter message: A description of the error.
+    public static func playbackInterrupted(_ message: String) -> SpeechSynthesisError {
+        SpeechSynthesisError(kind: .playbackInterrupted, message: message)
     }
 
     /// A built-in model's engine or a system framework failed.

@@ -82,6 +82,63 @@ struct FileTests {
         #expect(try scratch.contents().isEmpty)
     }
 
+    @Test func cancellationAfterAWriteLeavesTheDestinationAsItWas() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.wav")
+        try Data("old".utf8).write(to: url)
+        // The executor returns one piece, then waits until the task is cancelled.
+        var model = FakeModel(pieceCount: 3)
+        model.blocksAfter = 1
+        let synthesizer = SpeechSynthesizer(model: model)
+        let task = Task { try await synthesizer.synthesize("Hello.", to: url) }
+
+        var blocked = model.log.blocked.makeAsyncIterator()
+        await blocked.next()
+        // The first piece is in the temporary file, and the destination is not opened.
+        let names = try scratch.contents()
+        #expect(names.count == 2)
+        let temporary = try #require(names.first { $0 != "speech.wav" })
+        #expect(temporary.hasPrefix(".speech."))
+        #expect(temporary.hasSuffix(".wav"))
+        let attributes = try FileManager.default.attributesOfItem(atPath: scratch.file(temporary).path)
+        #expect((attributes[.size] as? Int ?? 0) > 0)
+        #expect(try Data(contentsOf: url) == Data("old".utf8))
+
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(try Data(contentsOf: url) == Data("old".utf8))
+        #expect(try scratch.contents() == ["speech.wav"])
+        #expect(model.log.released == 1)
+    }
+
+    @Test func aCancellationThatTheModelReportsAsTheEndWritesNoFile() async throws {
+        // A model can return from a cancelled call with no error. The result is still a cancellation.
+        struct Quiet: SpeechSynthesisModel {
+            final class Executor: SpeechSynthesisExecutor {
+                func next() async throws -> AudioSamples? {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return AudioSamples([0.1, 0.2], sampleRate: 24_000)
+                }
+            }
+            func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+                Executor()
+            }
+        }
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.wav")
+        try Data("old".utf8).write(to: url)
+        let synthesizer = SpeechSynthesizer(model: Quiet())
+        await #expect(throws: CancellationError.self) {
+            try await Task { try await synthesizer.synthesize("Hello.", to: url) }.value
+        }
+        #expect(try Data(contentsOf: url) == Data("old".utf8))
+        #expect(try scratch.contents() == ["speech.wav"])
+    }
+
     @Test func aRefusedTextCreatesNoFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
@@ -105,5 +162,74 @@ struct FileTests {
         }
         #expect(model.log.requests.isEmpty)
         #expect(try scratch.contents() == ["folder.wav"])
+    }
+
+    @Test func aLinkWithAnotherExtensionIsRefusedAndItsTargetSurvives() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let target = scratch.file("target.caf")
+        try Data("old".utf8).write(to: target)
+        let link = scratch.file("link.wav")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let model = FakeModel()
+
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model).synthesize("Hello.", to: link)
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try Data(contentsOf: target) == Data("old".utf8))
+        #expect(try scratch.contents() == ["link.wav", "target.caf"])
+    }
+
+    @Test func aLinkWithTheSameExtensionKeepsTheLinkAndReplacesItsTarget() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        try FileManager.default.createDirectory(at: scratch.file("folder"), withIntermediateDirectories: false)
+        let target = scratch.file("folder/target.wav")
+        try Data("old".utf8).write(to: target)
+        let link = scratch.file("link.wav")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let model = FakeModel()
+
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: link)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == target.path)
+        #expect(try TestAudio.read(target).channels == [model.samples])
+        #expect(try scratch.contents() == ["folder", "link.wav"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.file("folder").path) == ["target.wav"])
+    }
+
+    @Test func aDirectoryThatDoesNotExistIsAnErrorBeforeTheModelWorks() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let model = FakeModel()
+        do {
+            try await SpeechSynthesizer(model: model).synthesize("Hello.", to: scratch.file("missing/speech.wav"))
+            Issue.record("No error was thrown.")
+        } catch {
+            // The file system's error arrives with its own type.
+            #expect((error as? CocoaError)?.code == .fileNoSuchFile, "\(error)")
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try scratch.contents().isEmpty)
+    }
+
+    @Test func aDirectoryThatCannotBeWrittenToIsAnErrorBeforeTheModelWorks() async throws {
+        let scratch = try Scratch()
+        let folder = scratch.file("locked")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            scratch.remove()
+        }
+        let model = FakeModel()
+        do {
+            try await SpeechSynthesizer(model: model).synthesize("Hello.", to: folder.appending(path: "speech.wav"))
+            Issue.record("No error was thrown.")
+        } catch {
+            #expect((error as? CocoaError)?.code == .fileWriteNoPermission, "\(error)")
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
     }
 }

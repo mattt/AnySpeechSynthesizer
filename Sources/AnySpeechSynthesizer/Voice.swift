@@ -11,7 +11,7 @@ extension SpeechSynthesizer {
     ///
     /// ```swift
     /// let british = try await synthesizer.voices().first { voice in
-    ///     voice.languages.contains(Locale.Language(identifier: "en-GB"))
+    ///     voice.supports(Locale.Language(identifier: "en-GB"))
     /// }
     /// try await synthesizer.speak("Mind the gap.", voice: british)
     /// ```
@@ -25,6 +25,10 @@ extension SpeechSynthesizer {
     ///
     /// A voice belongs to the model that listed it.
     /// The identifier of one model's voice means nothing to another model.
+    ///
+    /// Two voices are equal when all of their properties are equal.
+    /// A voice that you create from an identifier alone is not equal to the voice that a model lists,
+    /// so compare the ``id`` to find a voice in a list.
     public struct Voice: Sendable, Hashable, Identifiable {
         /// The gender that a model states for a voice.
         public enum Gender: String, Sendable, Hashable, CaseIterable {
@@ -122,6 +126,32 @@ extension SpeechSynthesizer {
             self.gender = gender
             self.quality = quality
             self.traits = traits
+        }
+
+        /// Whether the voice speaks a language.
+        ///
+        /// A voice supports a language when the language codes are the same
+        /// and the voice has the region and the script that the language names.
+        /// A language with no region, such as `en`, matches a voice for any region, such as `en-GB`.
+        /// A script that an identifier does not state is the usual script of the language and region,
+        /// so `zh-Hans` matches a voice for `zh-CN`.
+        ///
+        /// `Locale.Language` values are equal only when their identifiers are the same,
+        /// so use this method, and not `languages.contains(_:)`, to choose voices for a user's language.
+        ///
+        /// - Parameter language: The language to look for.
+        /// - Returns: `true` when one of ``languages`` matches the language.
+        public func supports(_ language: Locale.Language) -> Bool {
+            languages.contains { candidate in
+                guard let code = language.languageCode, candidate.languageCode == code else { return false }
+                if let region = language.region, candidate.region != region { return false }
+                if let script = language.script {
+                    // The maximal identifier states the usual script of the voice's language and region.
+                    let usual = Locale.Language(identifier: candidate.maximalIdentifier).script
+                    if (candidate.script ?? usual) != script { return false }
+                }
+                return true
+            }
         }
     }
 }

@@ -7,23 +7,21 @@ import Testing
 /// Tests of the system's speech synthesizer. They need no download, no network, and no recording.
 ///
 /// The voices of a machine differ, and a CI runner can have few.
-/// The suite does not run on a machine with no voice.
+/// The suite does not run on a machine where the system lists no voice;
+/// ``SystemSpeechSynthesisModelRuleTests`` has the tests that need none.
 /// A test that needs a second voice or a voice for a language records a known issue when there is none.
 /// No test compares samples with stored values: the tests check the format, that the speech is not silent,
 /// and how one result relates to another.
-@Suite(.enabled(if: SystemSpeechSynthesisModel().isAvailable), .timeLimit(.minutes(2)))
+@Suite(.enabled(if: !AVSpeechSynthesisVoice.speechVoices().isEmpty), .timeLimit(.minutes(2)))
 struct SystemSpeechSynthesisModelTests {
     let synthesizer = SpeechSynthesizer()
     static let sentence = "The quick brown fox jumps over the lazy dog."
 
     /// Requires that audio is speech-like: Float32, mono, and not silent.
     func expectSpeech(_ audio: SynthesizedAudio, sourceLocation: SourceLocation = #_sourceLocation) {
-        let format = audio.buffer.format
-        #expect(format.commonFormat == .pcmFormatFloat32, sourceLocation: sourceLocation)
-        #expect(!format.isInterleaved, sourceLocation: sourceLocation)
-        #expect(format.channelCount == 1, sourceLocation: sourceLocation)
-        #expect(format.sampleRate >= 8_000, sourceLocation: sourceLocation)
-        let samples = TestAudio.channels(audio.buffer)[0]
+        #expect(audio.samples.channelCount == 1, sourceLocation: sourceLocation)
+        #expect(audio.samples.sampleRate >= 8_000, sourceLocation: sourceLocation)
+        let samples = audio.samples.channels.first ?? []
         #expect(samples.allSatisfy { $0.isFinite }, sourceLocation: sourceLocation)
         // The speech is not silent; this is not a check of how it sounds.
         #expect(TestAudio.peak(samples) > 0.05, sourceLocation: sourceLocation)
@@ -45,15 +43,19 @@ struct SystemSpeechSynthesisModelTests {
         #expect(pieces.count > 1)
         var position: AVAudioFramePosition = 0
         for piece in pieces {
-            #expect(piece.buffer.format == first.buffer.format)
-            #expect(piece.buffer.frameLength > 0)
+            #expect(piece.samples.sampleRate == first.samples.sampleRate)
+            #expect(piece.samples.channelCount == 1)
+            #expect(piece.samples.frameCount > 0)
             #expect(piece.framePosition == position)
-            position += AVAudioFramePosition(piece.buffer.frameLength)
+            position += AVAudioFramePosition(piece.samples.frameCount)
         }
         let whole = try await synthesizer.synthesize(text)
         expectSpeech(whole)
         // Two runs of one text have the same length within 5 percent.
-        #expect(abs(Double(position) - Double(whole.buffer.frameLength)) < 0.05 * Double(position))
+        #expect(abs(Double(position) - Double(whole.samples.frameCount)) < 0.05 * Double(position))
+        // The system reports an end after each part of a long text. A run that stopped there would be short.
+        let single = try await synthesizer.synthesize(Self.sentence)
+        #expect(whole.duration > 0.7 * 8 * single.duration)
     }
 
     @Test func aFileHasTheVoicesSampleRate() async throws {
@@ -64,7 +66,7 @@ struct SystemSpeechSynthesisModelTests {
         let file = try TestAudio.read(url)
         let buffer = try await synthesizer.synthesize(Self.sentence)
 
-        #expect(file.sampleRate == buffer.buffer.format.sampleRate)
+        #expect(file.sampleRate == buffer.samples.sampleRate)
         #expect(file.channels.count == 1)
         #expect(TestAudio.peak(file.channels[0]) > 0.05)
         #expect(try scratch.contents() == ["speech.wav"])
@@ -72,7 +74,7 @@ struct SystemSpeechSynthesisModelTests {
 
     @Test func sampleRateOptionGivesThatRate() async throws {
         let audio = try await synthesizer.synthesize(Self.sentence, options: SynthesisOptions(sampleRate: 48_000))
-        #expect(audio.buffer.format.sampleRate == 48_000)
+        #expect(audio.samples.sampleRate == 48_000)
         expectSpeech(audio)
         let native = try await synthesizer.synthesize(Self.sentence)
         // The speech has the same length in seconds at both rates, within 5 percent.
@@ -101,12 +103,12 @@ struct SystemSpeechSynthesisModelTests {
         let full = try await synthesizer.synthesize(Self.sentence)
         let half = try await synthesizer.synthesize(Self.sentence, options: SynthesisOptions(volume: 0.5))
         let ratio =
-            TestAudio.level(TestAudio.channels(half.buffer)[0]) / TestAudio.level(TestAudio.channels(full.buffer)[0])
+            TestAudio.level(half.samples.channels[0]) / TestAudio.level(full.samples.channels[0])
         // Two runs of the system's synthesizer can differ a little, so the ratio has a tolerance.
         #expect(abs(ratio - 0.5) < 0.05)
 
         let silent = try await synthesizer.synthesize(Self.sentence, options: SynthesisOptions(volume: 0))
-        #expect(TestAudio.peak(TestAudio.channels(silent.buffer)[0]) == 0)
+        #expect(TestAudio.peak(silent.samples.channels[0]) == 0)
     }
 
     @Test func customOptionsSetTheUtterancesOwnRate() async throws {
@@ -121,8 +123,8 @@ struct SystemSpeechSynthesisModelTests {
     @Test func ssmlIsSpokenAndABreakAddsTime() async throws {
         let plain = try await synthesizer.synthesize(.ssml("<speak>One two.</speak>"))
         let paused = try await synthesizer.synthesize(.ssml("<speak>One <break time=\"2s\"/> two.</speak>"))
-        #expect(TestAudio.peak(TestAudio.channels(plain.buffer)[0]) > 0.05)
-        #expect(TestAudio.peak(TestAudio.channels(paused.buffer)[0]) > 0.05)
+        #expect(TestAudio.peak(plain.samples.channels[0]) > 0.05)
+        #expect(TestAudio.peak(paused.samples.channels[0]) > 0.05)
         #expect(paused.duration > plain.duration + 1)
     }
 
@@ -141,23 +143,76 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
+    /// The voices that the tests speak with: no Personal Voice, which is a person's data, and no novelty voice.
+    func ordinaryVoices() async throws -> [SpeechSynthesizer.Voice] {
+        try await synthesizer.voices().filter { $0.traits.isDisjoint(with: [.personal, .novelty]) }
+    }
+
     @Test func aChosenVoiceSpeaks() async throws {
-        let voices = try await synthesizer.voices().filter { !$0.traits.contains(.novelty) }
-        let english = voices.filter { $0.languages.contains { $0.languageCode == "en" } }
-        withKnownIssue("The machine has fewer than two English voices.") {
+        let voices = try await ordinaryVoices()
+        let english = voices.filter { $0.supports(Locale.Language(identifier: "en")) }
+        withKnownIssue("The machine has fewer than two ordinary English voices.") {
             #expect(english.count >= 2)
         } when: {
             english.count < 2
         }
         // The first and the last voice are two different voices when there are two.
-        for voice in Set([english.first, english.last].compactMap { $0 }) {
+        // Without an English voice, the test speaks with a voice for another language.
+        let candidates = english.isEmpty ? voices : english
+        let chosen = Set([candidates.first, candidates.last].compactMap { $0 })
+        try #require(!chosen.isEmpty, "The machine has only Personal Voices and novelty voices.")
+        for voice in chosen {
             expectSpeech(try await synthesizer.synthesize(Self.sentence, voice: voice))
         }
     }
 
+    @Test func theUtteranceHasTheVoiceAndTheSettingsOfTheRequest() async throws {
+        typealias Model = SystemSpeechSynthesisModel
+        let text = SpeechText(Self.sentence)
+        // Every voice in the list makes an utterance with that voice.
+        let voices = try await synthesizer.voices()
+        for voice in voices {
+            let utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text, voice: voice))
+            #expect(utterance.voice?.identifier == voice.id)
+            #expect(utterance.speechString == Self.sentence)
+        }
+
+        // A language selects a voice for that language. The voice wins over the language.
+        let anyVoice = try #require(voices.first)
+        let voiceLanguage = try #require(anyVoice.languages.first)
+        var options = SynthesisOptions(language: voiceLanguage)
+        var utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text, options: options))
+        let chosenLanguage = try #require(utterance.voice?.language)
+        #expect(Locale.Language(identifier: chosenLanguage).languageCode == voiceLanguage.languageCode)
+        if let other = voices.first(where: { $0.languages.first?.languageCode != voiceLanguage.languageCode }) {
+            utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text, voice: other, options: options))
+            #expect(utterance.voice?.identifier == other.id)
+        }
+
+        // Without a voice and a language, the system chooses.
+        utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text))
+        #expect(utterance.voice == nil)
+        #expect(utterance.rate == AVSpeechUtteranceDefaultSpeechRate)
+        #expect(utterance.pitchMultiplier == 1)
+        #expect(utterance.volume == 1)
+
+        // The common options set the utterance, and the package applies the volume.
+        options = SynthesisOptions(rate: 2, pitch: 1.5, volume: 0.5)
+        utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text, options: options))
+        #expect(utterance.rate == Model.utteranceRate(forSpeed: 2))
+        #expect(utterance.pitchMultiplier == 1.5)
+        #expect(utterance.volume == 1)
+
+        // The custom options replace the common ones.
+        options[custom: Model.self] = .init(rate: 0.25, pitchMultiplier: 0.75)
+        utterance = try Model.utterance(for: SpeechSynthesisRequest(text: text, options: options))
+        #expect(utterance.rate == 0.25)
+        #expect(utterance.pitchMultiplier == 0.75)
+    }
+
     @Test func aLanguageSelectsAVoice() async throws {
         let german = Locale.Language(identifier: "de")
-        let hasGerman = try await synthesizer.voices().contains { $0.languages.contains { $0.languageCode == "de" } }
+        let hasGerman = try await synthesizer.voices().contains { $0.supports(german) }
         guard hasGerman else {
             withKnownIssue("The machine has no German voice.") {
                 Issue.record("No German voice is installed.")
@@ -208,10 +263,65 @@ struct SystemSpeechSynthesisModelTests {
     }
 
     @Test func rateAndPitchWithSSMLAreErrors() async throws {
-        for options in [SynthesisOptions(rate: 1.5), SynthesisOptions(pitch: 1.5)] {
+        // The system ignores these settings for SSML, so the model refuses them, also as custom options.
+        var customRate = SynthesisOptions()
+        customRate[custom: SystemSpeechSynthesisModel.self] = .init(rate: 0.6)
+        var customPitch = SynthesisOptions()
+        customPitch[custom: SystemSpeechSynthesisModel.self] = .init(pitchMultiplier: 1.5)
+        for options in [SynthesisOptions(rate: 1.5), SynthesisOptions(pitch: 1.5), customRate, customPitch] {
             await expectError(.unsupportedConfiguration) {
                 _ = try await synthesizer.synthesize(.ssml("<speak>Hello.</speak>"), options: options)
             }
+        }
+    }
+
+    @Test func anSSMLTextWithTwoVoicesHasOneSampleRate() async throws {
+        // On macOS 27, the Eloquence voices give 16 kHz and the compact voices give 22.05 kHz.
+        let voices = try await ordinaryVoices().filter { $0.supports(Locale.Language(identifier: "en")) }
+        guard
+            let first = voices.first(where: { $0.id.contains("eloquence") }),
+            let second = voices.first(where: { $0.id.contains(".compact.") })
+        else {
+            withKnownIssue("The machine does not have an Eloquence voice and a compact voice for English.") {
+                Issue.record("Two voices with different sample rates are not installed.")
+            }
+            return
+        }
+        let text = SpeechText.ssml(
+            // The system finds a voice by its identifier. For a name such as Eddy, it uses another voice.
+            "<speak><voice name=\"\(first.id)\">One two three.</voice>"
+                + "<voice name=\"\(second.id)\">Four five six.</voice></speak>"
+        )
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        let sampleRate = try #require(pieces.first?.samples.sampleRate)
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == sampleRate })
+        var samples = try #require(pieces.first?.samples)
+        for piece in pieces.dropFirst() { samples.append(piece.samples) }
+        expectSpeech(SynthesizedAudio(samples: samples, framePosition: 0))
+
+        // The system gave two rates, so the synthesizer resampled a part. Another system can give one.
+        let executor = try await SystemSpeechSynthesisModel().makeExecutor(for: SpeechSynthesisRequest(text: text))
+        var rates: Set<Double> = []
+        while let piece = try await executor.next() { rates.insert(piece.sampleRate) }
+        withKnownIssue("The system gave one sample rate for two voices, so the resampling was not used.") {
+            #expect(rates.count == 2)
+        } when: {
+            rates.count < 2
+        }
+    }
+
+    @Test func aDirectCallChecksTheRequestAsTheSynthesizerDoes() async throws {
+        let model = SystemSpeechSynthesisModel()
+        func refuse(_ kind: SpeechSynthesisError.Kind, _ request: SpeechSynthesisRequest) async {
+            await expectError(kind) { _ = try await model.makeExecutor(for: request) }
+        }
+        await refuse(.invalidText, SpeechSynthesisRequest(text: SpeechText("  ")))
+        await refuse(.unsupportedMarkup, SpeechSynthesisRequest(text: SpeechText("Hi.", markup: .init(rawValue: "x"))))
+        for options in [
+            SynthesisOptions(rate: 0), SynthesisOptions(rate: .nan), SynthesisOptions(pitch: -1),
+            SynthesisOptions(volume: 2), SynthesisOptions(sampleRate: 0),
+        ] {
+            await refuse(.unsupportedConfiguration, SpeechSynthesisRequest(text: SpeechText("Hi."), options: options))
         }
     }
 
@@ -238,8 +348,8 @@ struct SystemSpeechSynthesisModelTests {
         var frames: AVAudioFramePosition = 0
         var sampleRate = 0.0
         for try await audio in synthesizer.streamSynthesis(of: Self.longText) {
-            frames += AVAudioFramePosition(audio.buffer.frameLength)
-            sampleRate = audio.buffer.format.sampleRate
+            frames += AVAudioFramePosition(audio.samples.frameCount)
+            sampleRate = audio.samples.sampleRate
             if frames > 20_000 { break }
         }
         #expect(frames > 20_000)
@@ -249,11 +359,224 @@ struct SystemSpeechSynthesisModelTests {
         expectSpeech(try await synthesizer.synthesize(Self.sentence))
     }
 
+    /// Makes an executor of the system model for a text.
+    func makeExecutor(for text: String) async throws -> SystemSpeechExecutor {
+        let request = SpeechSynthesisRequest(text: SpeechText(text))
+        return try #require(try await SystemSpeechSynthesisModel().makeExecutor(for: request) as? SystemSpeechExecutor)
+    }
+
+    /// Requires that the system delivers no buffer during an interval.
+    func expectNoCallbacks(
+        on queue: SystemSpeechQueue,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        // A callback that was on its way when the synthesizer was released can still arrive.
+        try await Task.sleep(for: .milliseconds(200))
+        let count = queue.callbackCount
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(queue.callbackCount == count, sourceLocation: sourceLocation)
+    }
+
+    @Test func theSynthesizerLivesFromTheFirstCallToTheEnd() async throws {
+        let executor = try await makeExecutor(for: Self.sentence)
+        // The executor does no work before the first call.
+        #expect(!executor.isWriting)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(executor.queue.callbackCount == 0)
+
+        #expect(try await executor.next() != nil)
+        #expect(executor.isWriting)
+        while try await executor.next() != nil {}
+        #expect(!executor.isWriting)
+        #expect(try await executor.next() == nil)
+    }
+
+    @Test func cancellationReleasesTheSynthesizerAndStopsTheCallbacks() async throws {
+        let executor = try await makeExecutor(for: Self.longText)
+        let task = Task {
+            var frameCount = 0
+            while let piece = try await executor.next() { frameCount += piece.frameCount }
+            return frameCount
+        }
+        try await TestAudio.wait { executor.queue.callbackCount > 0 }
+        #expect(executor.isWriting)
+        task.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        #expect(!executor.isWriting)
+        try await expectNoCallbacks(on: executor.queue)
+        // The cancelled executor has no audio left.
+        await #expect(throws: CancellationError.self) {
+            _ = try await executor.next()
+        }
+    }
+
+    @Test func releasingTheExecutorStopsTheCallbacks() async throws {
+        var executor: SystemSpeechExecutor? = try await makeExecutor(for: Self.longText)
+        let queue = try #require(executor?.queue)
+        #expect(try await executor?.next() != nil)
+        executor = nil
+        try await expectNoCallbacks(on: queue)
+    }
+
+    @Test func aCancellationFromTheSystemIsACancellation() async throws {
+        // The delegate's `didCancel` is not the end of the speech.
+        let queue = SystemSpeechQueue()
+        queue.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        queue.speechSynthesizer(AVSpeechSynthesizer(), didCancel: AVSpeechUtterance(string: "Hello."))
+        await #expect(throws: CancellationError.self) {
+            _ = try await queue.next(maximumLength: 100)
+        }
+        // The normal end returns the audio, then `nil`.
+        let finished = SystemSpeechQueue()
+        finished.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        finished.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "Hello."))
+        #expect(try await finished.next(maximumLength: 100) == AudioSamples([0.1, 0.2], sampleRate: 22_050))
+        #expect(try await finished.next(maximumLength: 100) == nil)
+        // A cancellation after the end does not change the end.
+        finished.close(with: .cancelled)
+        #expect(try await finished.next(maximumLength: 100) == nil)
+    }
+
+    @Test func theQueueReturnsPiecesOfOneRateUpToTheLimit() async throws {
+        let queue = SystemSpeechQueue()
+        for value in [Float(0.1), 0.2, 0.3] {
+            queue.append(TestAudio.buffer([value, value], sampleRate: 22_050))
+        }
+        queue.append(TestAudio.buffer([0.4], sampleRate: 16_000))
+        // A buffer with no frames is not the end.
+        queue.append(TestAudio.buffer([], sampleRate: 16_000))
+        queue.append(TestAudio.buffer([0.5], sampleRate: 16_000))
+        queue.close(with: .finished)
+        #expect(queue.callbackCount == 6)
+
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.1, 0.1, 0.2, 0.2], sampleRate: 22_050))
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.3, 0.3], sampleRate: 22_050))
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.4, 0.5], sampleRate: 16_000))
+        #expect(try await queue.next(maximumLength: 4) == nil)
+
+        // Many buffers are read in order, also after the queue removes the read ones.
+        let long = SystemSpeechQueue()
+        for index in 0 ..< 5_000 { long.append(TestAudio.buffer([Float(index)], sampleRate: 22_050)) }
+        long.close(with: .finished)
+        var values: [Float] = []
+        while let piece = try await long.next(maximumLength: 3) { values += piece.channels[0] }
+        #expect(values == (0 ..< 5_000).map { Float($0) })
+    }
+
+    @Test func twoReadersBeforeTheFirstAudioBothReturn() async throws {
+        // The end with no audio: both readers get the end.
+        var queue = SystemSpeechQueue()
+        var readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.close(with: .finished)
+        for reader in readers { #expect(try await reader.value == nil) }
+
+        // One buffer, then the end: one reader gets the audio, and the other gets the end.
+        queue = SystemSpeechQueue()
+        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        try await TestAudio.wait { queue.waiterCount == 1 }
+        queue.close(with: .finished)
+        var results: [AudioSamples?] = []
+        for reader in readers { results.append(try await reader.value) }
+        #expect(results.compactMap { $0 } == [AudioSamples([0.1, 0.2], sampleRate: 22_050)])
+
+        // A cancellation: both readers throw.
+        queue = SystemSpeechQueue()
+        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.close(with: .cancelled)
+        for reader in readers {
+            await #expect(throws: CancellationError.self) { _ = try await reader.value }
+        }
+    }
+
+    @Test func twoReadersOfOneExecutorBothFinish() async throws {
+        let executor = try await makeExecutor(for: Self.sentence)
+        let readers = (0 ..< 2).map { _ in
+            Task {
+                var frameCount = 0
+                while let piece = try await executor.next() { frameCount += piece.frameCount }
+                return frameCount
+            }
+        }
+        var frameCount = 0
+        for reader in readers { frameCount += try await reader.value }
+        // The readers share the audio of one utterance.
+        #expect(frameCount > 8_000)
+        #expect(!executor.isWriting)
+    }
+
     @Test func twoTextsAtTheSameTimeBothFinish() async throws {
         async let first = synthesizer.synthesize(Self.sentence)
         async let second = synthesizer.synthesize("A second sentence, spoken at the same time as the first.")
         expectSpeech(try await first)
         expectSpeech(try await second)
+    }
+}
+
+/// Tests of the system model's rules, which need no voice and no synthesis.
+struct SystemSpeechSynthesisModelRuleTests {
+    typealias Model = SystemSpeechSynthesisModel
+
+    @Test func theModelIsAvailableWhenTheSystemListsAVoice() async throws {
+        let systemVoices = AVSpeechSynthesisVoice.speechVoices()
+        #expect(Model().isAvailable == !systemVoices.isEmpty)
+        #expect(Model().availability == (systemVoices.isEmpty ? .unavailable(.noVoicesInstalled) : .available))
+        #expect(try await Model().voices().map(\.id) == systemVoices.map(\.identifier))
+        #expect(try await Model().assetInstallationRequest() == nil)
+    }
+
+    @Test func aSystemWithNoVoiceIsAnErrorAndNotSilence() {
+        #expect(throws: Never.self) { try Model.checkVoices(count: 1) }
+        do {
+            try Model.checkVoices(count: 0)
+            Issue.record("No error was thrown.")
+        } catch let error as SpeechSynthesisError {
+            #expect(error.kind == .unavailableModel)
+        } catch {
+            Issue.record("The error is \(error).")
+        }
+    }
+
+    @Test func customOptionsOutOfRangeAreErrors() {
+        let refused: [Model.CustomSynthesisOptions] = [
+            .init(rate: .nan), .init(rate: .infinity), .init(rate: -0.1), .init(rate: 1.1),
+            .init(pitchMultiplier: .nan), .init(pitchMultiplier: 0.4), .init(pitchMultiplier: 2.1),
+        ]
+        for custom in refused {
+            var options = SynthesisOptions()
+            options[custom: Model.self] = custom
+            do {
+                _ = try Model.utterance(for: SpeechSynthesisRequest(text: SpeechText("Hello."), options: options))
+                Issue.record("\(custom) was accepted.")
+            } catch let error as SpeechSynthesisError {
+                #expect(error.kind == .unsupportedConfiguration)
+            } catch {
+                Issue.record("The error is \(error).")
+            }
+        }
+        var options = SynthesisOptions()
+        options[custom: Model.self] = .init(rate: 0, pitchMultiplier: 2)
+        #expect(throws: Never.self) {
+            _ = try Model.utterance(for: SpeechSynthesisRequest(text: SpeechText("Hello."), options: options))
+        }
+    }
+
+    @Test func onlyPlainTextIsSpokenAsItIs() throws {
+        // A markup that the model does not know is never spoken as plain text.
+        let text = SpeechText("Hello <p:500> world", markup: SpeechText.Markup(rawValue: "caramel"))
+        do {
+            _ = try Model.utterance(for: SpeechSynthesisRequest(text: text))
+            Issue.record("No error was thrown.")
+        } catch let error as SpeechSynthesisError {
+            #expect(error.kind == .unsupportedMarkup)
+        }
+        let plain = try Model.utterance(for: SpeechSynthesisRequest(text: SpeechText("Hello <p:500> world")))
+        #expect(plain.speechString == "Hello <p:500> world")
     }
 
     // MARK: - The rate table

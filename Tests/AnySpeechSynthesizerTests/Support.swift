@@ -19,6 +19,28 @@ enum TestAudio {
         PCM.floatSamples(from: buffer).channels
     }
 
+    /// A deinterleaved Float32 buffer with one channel.
+    static func buffer(_ samples: [Float], sampleRate: Double) -> AVAudioPCMBuffer {
+        SynthesizedAudio(samples: AudioSamples(samples, sampleRate: sampleRate), framePosition: 0).makeBuffer()
+    }
+
+    /// Waits until a condition is true, and records an issue when it is not true in time.
+    static func wait(
+        for duration: Duration = .seconds(10),
+        sourceLocation: SourceLocation = #_sourceLocation,
+        until condition: () -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + duration
+        while !condition() {
+            guard clock.now < deadline else {
+                Issue.record("The condition was not true in \(duration).", sourceLocation: sourceLocation)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     /// The root mean square of samples.
     static func level(_ samples: [Float]) -> Float {
         guard !samples.isEmpty else { return 0 }
@@ -87,6 +109,13 @@ struct FakeModel: SpeechSynthesisModel {
         }
 
         let counts = Mutex(Counts())
+        /// One element each time an executor reaches the call at which it blocks.
+        let blocked: AsyncStream<Void>
+        let block: AsyncStream<Void>.Continuation
+
+        init() {
+            (blocked, block) = AsyncStream<Void>.makeStream()
+        }
 
         var requests: [SpeechSynthesisRequest] { counts.withLock { $0.requests } }
         var nextCalls: Int { counts.withLock { $0.nextCalls } }
@@ -100,6 +129,8 @@ struct FakeModel: SpeechSynthesisModel {
     var failure: FakeEngineError?
     /// The time that each call to an executor takes.
     var delay: Duration?
+    /// The number of pieces after which an executor's call does not return until its task is cancelled.
+    var blocksAfter: Int?
     let log = Log()
 
     /// A model whose executor returns a number of pieces of a tone.
@@ -122,20 +153,22 @@ struct FakeModel: SpeechSynthesisModel {
         if let voice = request.voice, !["one", "two"].contains(voice.id) {
             throw SpeechSynthesisError.voiceNotFound("The model has no voice with the identifier \(voice.id).")
         }
-        return Executor(pieces: pieces, failure: failure, delay: delay, log: log)
+        return Executor(pieces: pieces, failure: failure, delay: delay, blocksAfter: blocksAfter, log: log)
     }
 
     final class Executor: SpeechSynthesisExecutor {
         let pieces: [AudioSamples]
         let failure: FakeEngineError?
         let delay: Duration?
+        let blocksAfter: Int?
         let log: Log
         let index = Mutex(0)
 
-        init(pieces: [AudioSamples], failure: FakeEngineError?, delay: Duration?, log: Log) {
+        init(pieces: [AudioSamples], failure: FakeEngineError?, delay: Duration?, blocksAfter: Int?, log: Log) {
             self.pieces = pieces
             self.failure = failure
             self.delay = delay
+            self.blocksAfter = blocksAfter
             self.log = log
         }
 
@@ -150,9 +183,88 @@ struct FakeModel: SpeechSynthesisModel {
                 defer { index += 1 }
                 return index
             }
+            if index == blocksAfter {
+                log.block.yield()
+                try await Task.sleep(for: .seconds(3_600))
+            }
             if index < pieces.count { return pieces[index] }
             if let failure { throw failure }
             return nil
+        }
+    }
+}
+
+/// An audio output that a test controls. It plays no sound.
+final class FakeOutput: SpeechOutput, Sendable {
+    /// What the output does with a buffer.
+    enum Behavior {
+        /// The output reports each buffer as played when it is scheduled.
+        case plays
+        /// The output reports nothing, as if the buffers wait in a device that is slow.
+        case holds
+        /// The output plays, then reports an interruption at the buffer with this index.
+        case interrupts(at: Int)
+        /// The output plays, then stops at the buffer with this index and reports nothing more.
+        case halts(at: Int)
+    }
+
+    struct State {
+        var format: AVAudioFormat?
+        var record: PlaybackRecord?
+        var scheduled: [Int] = []
+        var stopCount = 0
+        var isRunning = false
+    }
+
+    let behavior: Behavior
+    let state = Mutex<State>(State())
+
+    init(_ behavior: Behavior = .plays) {
+        self.behavior = behavior
+    }
+
+    var sampleRate: Double? { state.withLock { $0.format?.sampleRate } }
+    var scheduled: [Int] { state.withLock { $0.scheduled } }
+    var stopCount: Int { state.withLock { $0.stopCount } }
+    var isRunning: Bool { state.withLock { $0.isRunning } }
+
+    func start(format: AVAudioFormat, record: PlaybackRecord) throws {
+        state.withLock { state in
+            state.format = format
+            state.record = record
+            state.isRunning = true
+        }
+    }
+
+    func schedule(_ buffer: AVAudioPCMBuffer) {
+        let frameCount = Int(buffer.frameLength)
+        let (index, record) = state.withLock { state in
+            state.scheduled.append(frameCount)
+            return (state.scheduled.count - 1, state.record)
+        }
+        switch behavior {
+        case .plays:
+            record?.played(frameCount: frameCount)
+        case .holds:
+            break
+        case .interrupts(let last):
+            if index < last {
+                record?.played(frameCount: frameCount)
+            } else {
+                state.withLock { $0.isRunning = false }
+                record?.interrupted("The test interrupted the output.")
+            }
+        case .halts(let last):
+            if index >= last { state.withLock { $0.isRunning = false } }
+            // An engine that stops calls back for the buffers that it discards.
+            record?.played(frameCount: frameCount)
+        }
+    }
+
+    func stop() {
+        state.withLock { state in
+            state.stopCount += 1
+            state.isRunning = false
         }
     }
 }
