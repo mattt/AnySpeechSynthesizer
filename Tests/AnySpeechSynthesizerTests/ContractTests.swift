@@ -203,6 +203,97 @@ struct ContractTests {
         #expect(pieces.contains { $0.samples == model.pieces[3] })
     }
 
+    /// Collects the samples of a run of a model, as one channel.
+    func output(of model: FakeModel, sampleRate: Double? = nil) async throws -> [Float] {
+        let options = SynthesisOptions(sampleRate: sampleRate)
+        let pieces = try await TestAudio.collect(
+            SpeechSynthesizer(model: model).streamSynthesis(of: "Hello.", options: options)
+        )
+        #expect(pieces.map(\.framePosition) == positions(of: pieces))
+        return pieces.flatMap { $0.samples.channels[0] }
+    }
+
+    /// The number of frames at each end of a converted stream that the tests of values do not check.
+    ///
+    /// A converter assumes silence before the first frame of a stream and after the last,
+    /// so the samples at the two ends bend toward zero.
+    static let edge = 64
+
+    @Test func aChangeOfSampleRateKeepsAConstantSignalConstant() async throws {
+        func constant(_ frameCount: Int, _ sampleRate: Double) -> AudioSamples {
+            AudioSamples([Float](repeating: 0.5, count: frameCount), sampleRate: sampleRate)
+        }
+        var model = FakeModel()
+
+        // The first run is at the output's rate, and the second run is converted.
+        model.pieces = [constant(1_000, 24_000), constant(4_800, 48_000)]
+        var samples = try await output(of: model)
+        #expect(samples.count == 3_400)
+        // The first converted samples are at the join. Without the history of the first run, they were 0.36 and 0.54.
+        #expect(samples[1_000 ..< 1_008].allSatisfy { abs($0 - 0.5) < 0.01 }, "\(samples[1_000 ..< 1_008])")
+        #expect(samples.dropLast(Self.edge).allSatisfy { abs($0 - 0.5) < 0.01 })
+
+        // The first run is converted, and its last samples are at the join.
+        model.pieces = [constant(4_800, 48_000), constant(1_000, 24_000)]
+        samples = try await output(of: model, sampleRate: 24_000)
+        #expect(samples.count == 3_400)
+        #expect(samples[2_392 ..< 2_400].allSatisfy { abs($0 - 0.5) < 0.01 }, "\(samples[2_392 ..< 2_400])")
+        #expect(samples.dropFirst(Self.edge).allSatisfy { abs($0 - 0.5) < 0.01 })
+
+        // Both runs are converted.
+        model.pieces = [constant(2_205, 22_050), constant(2_400, 24_000), constant(2_205, 22_050)]
+        samples = try await output(of: model, sampleRate: 16_000)
+        #expect(samples.count == 4_800)
+        #expect(samples.dropFirst(Self.edge).dropLast(Self.edge).allSatisfy { abs($0 - 0.5) < 0.01 })
+    }
+
+    @Test func aChangeOfSampleRateKeepsAToneContinuous() async throws {
+        // One tone of 220 Hz in three runs. The second run has a length that is not a whole frame of the output.
+        func tone(from start: Double, frameCount: Int, sampleRate: Double) -> AudioSamples {
+            let samples = (0 ..< frameCount).map { frame in
+                Float(0.5 * sin(2 * Double.pi * 220 * (start + Double(frame) / sampleRate)))
+            }
+            return AudioSamples(samples, sampleRate: sampleRate)
+        }
+        func runs(_ parts: [(frameCount: Int, sampleRate: Double)]) -> [AudioSamples] {
+            var start = 0.0
+            return parts.map { part in
+                defer { start += Double(part.frameCount) / part.sampleRate }
+                return tone(from: start, frameCount: part.frameCount, sampleRate: part.sampleRate)
+            }
+        }
+        /// The largest difference between the output and the tone at the output's instants.
+        func error(of samples: [Float], sampleRate: Double) -> Float {
+            let expected = tone(from: 0, frameCount: samples.count, sampleRate: sampleRate).channels[0]
+            return zip(samples, expected).dropFirst(Self.edge).dropLast(Self.edge)
+                .reduce(0) { max($0, abs($1.0 - $1.1)) }
+        }
+        var model = FakeModel()
+
+        model.pieces = runs([(1_000, 24_000), (4_801, 48_000), (1_500, 24_000)])
+        var samples = try await output(of: model)
+        // 1,000 + 2,400.5 + 1,500 frames, to the next whole frame.
+        #expect(samples.count == 4_901)
+        // The third run starts half a frame after an instant of the output, which is 0.014 for this tone.
+        #expect(error(of: samples, sampleRate: 24_000) < 0.03)
+
+        model.pieces = runs([(2_205, 22_050), (2_401, 24_000), (4_410, 22_050)])
+        samples = try await output(of: model, sampleRate: 16_000)
+        #expect(abs(samples.count - 6_401) <= 1)
+        #expect(error(of: samples, sampleRate: 16_000) < 0.03)
+    }
+
+    @Test func manyChangesOfSampleRateDoNotChangeTheLength() async throws {
+        // Each pair is 1,000 + 2,400.5 frames at 24 kHz. A count for each run alone gave 340,100 frames.
+        var model = FakeModel()
+        let first = AudioSamples([Float](repeating: 0.5, count: 1_000), sampleRate: 24_000)
+        let second = AudioSamples([Float](repeating: 0.5, count: 4_801), sampleRate: 48_000)
+        model.pieces = (0 ..< 100).flatMap { _ in [first, second] }
+        let samples = try await output(of: model)
+        #expect(samples.count == 340_050)
+        #expect(samples.dropLast(Self.edge).allSatisfy { abs($0 - 0.5) < 0.01 })
+    }
+
     /// The position that each piece has when the pieces are consecutive.
     func positions(of pieces: [SynthesizedAudio]) -> [AVAudioFramePosition] {
         var position: AVAudioFramePosition = 0

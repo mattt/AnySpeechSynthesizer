@@ -18,10 +18,8 @@ struct SynthesisPipeline {
     private var inputIsEnded = false
     /// The sample rate and channel count of every piece that the run returns.
     private var output: (sampleRate: Double, channelCount: Int)?
-    /// The resampler for the executor's current rate, when that is not the output's rate.
-    private var resampler: StreamResampler?
-    /// A piece at a new rate, which waits until the resampler for the old rate is empty.
-    private var held: AudioSamples?
+    /// The conversion of the executor's pieces to the output's rate.
+    private var timeline: TimelineResampler?
     private var position: AVAudioFramePosition = 0
 
     init(model: any SpeechSynthesisModel, request: SpeechSynthesisRequest) {
@@ -41,19 +39,10 @@ struct SynthesisPipeline {
             }
             while true {
                 try Task.checkCancellation()
-                if let resampler {
-                    if let samples = try resampler.pull() {
-                        return emit(samples)
-                    }
-                    if resampler.isEnded { self.resampler = nil }
-                }
-                if let piece = held, resampler == nil {
-                    held = nil
-                    if let audio = try accept(piece) { return audio }
-                    continue
+                if let samples = try timeline?.pull() {
+                    return emit(samples)
                 }
                 if inputIsEnded {
-                    guard resampler == nil else { continue }
                     finish()
                     guard position > 0 else {
                         throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
@@ -64,22 +53,19 @@ struct SynthesisPipeline {
                 let samples = try await executor.next()
                 // An executor can return from a long call after the task was cancelled.
                 try Task.checkCancellation()
-                guard let samples else {
+                guard var samples else {
                     inputIsEnded = true
                     // Release the executor now, so that the engine frees its resources.
                     self.executor = nil
-                    resampler?.finishInput()
+                    timeline?.finishInput()
                     continue
                 }
                 try check(samples)
                 guard samples.frameCount > 0 else { continue }
-                if let resampler, resampler.inputRate != samples.sampleRate {
-                    // The engine changed its rate. Empty the resampler for the old rate first.
-                    resampler.finishInput()
-                    held = samples
-                    continue
+                if let volume = request.options.volume, volume != 1 {
+                    samples.scale(by: Float(volume))
                 }
-                if let audio = try accept(samples) { return audio }
+                try timeline?.feed(samples)
             }
         } catch {
             // A failure is the end of the run.
@@ -92,8 +78,7 @@ struct SynthesisPipeline {
     private mutating func finish() {
         isFinished = true
         executor = nil
-        resampler = nil
-        held = nil
+        timeline = nil
     }
 
     /// Wraps samples in the output's format at the stream's position.
@@ -119,29 +104,16 @@ struct SynthesisPipeline {
                 )
             }
         } else {
-            output = (request.options.sampleRate ?? samples.sampleRate, samples.channelCount)
-        }
-    }
-
-    /// Applies the volume, then returns the piece or gives it to the resampler.
-    ///
-    /// - Returns: A piece at the output's rate, or `nil` when the resampler has the audio.
-    private mutating func accept(_ samples: AudioSamples) throws -> SynthesizedAudio? {
-        guard let output else { return nil }
-        var samples = samples
-        if let volume = request.options.volume, volume != 1 {
-            samples.scale(by: Float(volume))
-        }
-        guard samples.sampleRate != output.sampleRate else { return emit(samples) }
-        if resampler == nil {
-            resampler = try StreamResampler(
-                from: samples.sampleRate,
-                to: output.sampleRate,
-                channelCount: output.channelCount
+            let sampleRate = request.options.sampleRate ?? samples.sampleRate
+            // The format's initializer checks the rate of the option too.
+            _ = try PCM.floatFormat(
+                sampleRate: sampleRate,
+                channelCount: samples.channelCount,
+                kind: .unsupportedConfiguration
             )
+            output = (sampleRate, samples.channelCount)
+            timeline = TimelineResampler(outputRate: sampleRate, channelCount: samples.channelCount)
         }
-        try resampler?.feed(samples)
-        return nil
     }
 }
 
@@ -161,6 +133,11 @@ extension SpeechSynthesisRequest {
     ///   and the model applies them;
     /// - ``SynthesisOptions/volume`` is from 0 through 1;
     /// - ``SynthesisOptions/sampleRate`` is finite and at least 1.
+    ///
+    /// The method checks the request against what the capabilities state, and no more.
+    /// A model can refuse a request that passes: the capabilities do not state every combination.
+    /// For example, ``SystemSpeechSynthesisModel`` changes the rate, and it accepts SSML,
+    /// but it refuses a rate with SSML when it makes the executor.
     ///
     /// - Parameter capabilities: The capabilities of the model that receives the request.
     /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``,

@@ -58,6 +58,17 @@ extension AudioSamples {
         self.sampleRate = sampleRate
     }
 
+    /// Creates audio from channels that the caller knows to have one length.
+    init(equalChannels channels: [[Float]], sampleRate: Double) {
+        self.channels = channels
+        self.sampleRate = sampleRate
+    }
+
+    /// Returns the frames in a range.
+    func frames(in range: Range<Int>) -> AudioSamples {
+        AudioSamples(equalChannels: channels.map { Array($0[range]) }, sampleRate: sampleRate)
+    }
+
     /// Appends the frames of audio with the same channel count.
     mutating func append(_ other: AudioSamples) {
         precondition(other.channelCount == channelCount, "The channel counts differ.")
