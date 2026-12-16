@@ -47,7 +47,7 @@ struct Synthesize: CancellableCommand {
     @concurrent func execute() async throws {
         var string = text.joined(separator: " ")
         if text.isEmpty {
-            string = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
+            string = String(decoding: try await StandardInput.readToEnd(), as: UTF8.self)
         }
         let speech = SpeechText(string, markup: ssml ? .ssml : .plain)
         let options = SynthesisOptions(

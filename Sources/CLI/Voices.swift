@@ -19,14 +19,7 @@ struct Voices: CancellableCommand {
     @concurrent func execute() async throws {
         let filter = language.map { Locale.Language(identifier: $0) }
         for voice in try await model.synthesizer().voices() {
-            if let filter {
-                guard
-                    voice.languages.contains(where: { candidate in
-                        candidate.languageCode == filter.languageCode
-                            && (filter.region == nil || candidate.region == filter.region)
-                    })
-                else { continue }
-            }
+            if let filter, !voice.supports(filter) { continue }
             let fields = [
                 voice.id,
                 voice.name,

@@ -7,8 +7,12 @@ struct Speak: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "speak",
         abstract: "Turn text into speech, and play it or write it to an audio file.",
-        discussion: "SIGINT and SIGTERM cancel the operation and remove an unfinished output file.",
-        subcommands: [Synthesize.self, Voices.self, Status.self],
+        discussion: """
+            SIGINT and SIGTERM cancel the operation and remove an unfinished output file. \
+            A first argument that is the name of a subcommand selects that subcommand. \
+            To speak such a word, name the subcommand: speak synthesize "status".
+            """,
+        subcommands: [Synthesize.self, Voices.self, Status.self, Prepare.self],
         defaultSubcommand: Synthesize.self
     )
 }

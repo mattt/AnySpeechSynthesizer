@@ -23,6 +23,7 @@ let package = Package(
             path: "Sources/CLI"
         ),
         .testTarget(name: "AnySpeechSynthesizerTests", dependencies: ["AnySpeechSynthesizer"]),
+        .testTarget(name: "SpeakTests", dependencies: ["speak"]),
     ],
     swiftLanguageModes: [.v6]
 )
