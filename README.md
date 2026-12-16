@@ -1,7 +1,7 @@
 # AnySpeechSynthesizer
 
-AnySpeechSynthesizer is a Swift package that turns text into speech,
-with a choice of engine.
+AnySpeechSynthesizer is a Swift package that turns text into speech
+with your choice of engine.
 
 ```swift
 import AnySpeechSynthesizer
@@ -11,23 +11,14 @@ let synthesizer = SpeechSynthesizer()
 try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav"))
 ```
 
-By default, `SpeechSynthesizer` uses Apple's `AVSpeechSynthesizer`,
-which is part of the system and needs no download.
-A model is the engine that makes the speech.
-Each model conforms to one protocol, `SpeechSynthesisModel`,
-so an app can change its engine without a change to the code that speaks.
-The protocol is designed for three kinds of engine:
-the system's, a model that runs downloaded weights on the device,
-and a hosted service.
-The system engine is the only one in the package now.
+The default `SystemSpeechSynthesisModel` uses Apple's built-in `AVSpeechSynthesizer`
+and needs no download.
+It's the only engine included.
+Switch engines by passing another `SpeechSynthesisModel` to `SpeechSynthesizer`.
+Synthesis calls stay the same.
 
-Every model returns Float32 audio,
-as a file, one value, a stream of pieces, or playback.
-An empty text, a voice that the model does not have, and unsupported markup are errors, and never silence.
-
-AnySpeechSynthesizer is the counterpart of
-[AnySpeechRecognizer](https://github.com/mattt/AnySpeechRecognizer),
-which turns speech into text.
+[AnySpeechRecognizer](https://github.com/mattt/AnySpeechRecognizer)
+turns speech into text.
 
 ## Requirements
 
@@ -36,8 +27,7 @@ which turns speech into text.
 
 ## Installation
 
-Add the package to your `Package.swift`.
-The package has no released version yet, so name the branch.
+Until the first release, specify a branch in your `Package.swift`.
 
 ```swift
 .package(url: "https://github.com/mattt/AnySpeechSynthesizer", branch: "main")
@@ -49,35 +39,38 @@ The library has no dependencies.
 
 ### Write a file
 
-The path extension of the destination selects the file type.
-Use `.wav` or `.caf` to keep the Float32 samples exactly,
-or `.m4a` for a smaller, lossy AAC file.
+Choose the format by filename extension.
+`.wav` and `.caf` preserve Float32 samples exactly,
+without conversion to 16-bit integers.
+Use `.m4a` for smaller, lossy AAC files.
 
 ```swift
 let synthesizer = SpeechSynthesizer()
 try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.m4a"))
 ```
 
-Before the model does any work, the synthesizer checks the destination and the text,
-and creates an empty temporary file next to the destination.
-So a directory that does not exist, or that you cannot write to, is an error at once.
-If synthesis fails or you cancel the task,
-the synthesizer removes the temporary file and leaves the destination as it was.
+Before synthesis, the synthesizer checks the destination and text,
+then creates an empty temporary file alongside the destination.
+Missing or unwritable directories cause an immediate error.
+On failure or cancellation, the synthesizer removes the temporary file
+and preserves the destination.
 
-For a short text, `synthesize(_:)` without a destination returns all of the speech in one value.
+### Synthesize in memory
+
+For short passages, `synthesize(_:)` returns a single value.
 
 ```swift
 let audio = try await synthesizer.synthesize("Hello, world.")
 print(audio.duration, audio.samples.sampleRate)
 ```
 
-A `SynthesizedAudio` holds its samples as arrays, one for each channel, and it does not change.
-For `AVAudioEngine` or `AVAudioFile`, `makeBuffer()` returns a new `AVAudioPCMBuffer` with a copy of the samples.
+`SynthesizedAudio` stores immutable Float32 `samples`, one array per channel.
+`makeBuffer()` copies the samples into a new `AVAudioPCMBuffer`
+for `AVAudioEngine` or `AVAudioFile`.
 
-### Stream the speech
+### Stream audio
 
-To play or send the start of a long text before the model reaches its end,
-call `streamSynthesis(of:)`.
+Call `streamSynthesis(of:)` to play or send audio during synthesis.
 
 ```swift
 for try await audio in synthesizer.streamSynthesis(of: chapter) {
@@ -85,41 +78,37 @@ for try await audio in synthesizer.streamSynthesis(of: chapter) {
 }
 ```
 
-Each `SynthesizedAudio` has its `samples` and its `framePosition` in the whole speech.
-All the pieces of one stream have one sample rate and one channel count.
-The stream does no work until you iterate it,
-and it asks the model for audio only when you ask the stream.
-To stop early, leave the loop or cancel the task.
+`framePosition` locates each `SynthesizedAudio` in the utterance.
+Sample rate and channel count stay constant.
+Iteration starts synthesis and requests audio on demand.
+To stop, exit the loop or cancel the task.
 
-### Play the speech
+### Play speech
 
-`speak` plays the stream through the default audio output
-and returns when the speech has played.
-Cancel the task to stop the speech.
+`speak` streams to the default audio output and returns when playback finishes.
+Cancel the task to stop.
 
 ```swift
 try await synthesizer.speak("The build finished.")
 ```
 
-If the audio output stops by itself before the speech has played,
-such as when the output device changes,
-`speak` throws an error of the kind `playbackInterrupted` and does not start again.
+If output stops unexpectedly, as during a device change,
+`speak` throws a `playbackInterrupted` error without restarting.
 
-On iOS, `speak` uses your app's audio session and does not set its category.
-Set a category that plays audio before you call it.
-Starting the audio engine can activate the session.
+On iOS, `speak` uses your app's audio session without changing its category.
+First set a category that supports playback.
+Starting the engine can activate the session.
 
-For a pause, another output device, or your own mix,
-schedule the buffers of a stream on your own player.
-With `AVAudioPlayerNode`, call `scheduleBuffer(_:completionHandler:)` from a synchronous function.
+For pauses, other outputs, or mixing, schedule buffers on your own player.
+With `AVAudioPlayerNode`, call `scheduleBuffer(_:completionHandler:)`
+from a synchronous function.
 The asynchronous form of that method returns after the buffer has played,
 so a loop that awaits it leaves a gap between the pieces.
 
 ### Choose a voice
 
-Each engine names its voices in its own way.
-`voices()` returns a model's voices with the same properties for every engine:
-an identifier, a name, languages, and where the model states them, a gender, a quality, and traits.
+`voices()` lists each voice's identifier, name, and languages,
+plus gender, quality, and traits when available.
 
 ```swift
 let voices = try await synthesizer.voices()
@@ -129,25 +118,24 @@ let british = voices.first { voice in
 try await synthesizer.speak("Mind the gap.", voice: british)
 ```
 
-`supports(_:)` compares the parts of a language, so a voice for `en-GB` supports `en`.
+`supports(_:)` compares language components, so an `en-GB` voice supports `en`.
 `Locale.Language` values are equal only when their identifiers are the same.
 
-A model selects a voice by its identifier only.
-When you know the identifier, create the voice directly.
+Each model selects voices by identifier alone.
+If you know the identifier, create the voice directly.
 
 ```swift
 let samantha = SpeechSynthesizer.Voice(id: "com.apple.voice.compact.en-US.Samantha")
 try await synthesizer.speak("Hello.", voice: samantha)
 ```
 
-Without a voice, a model uses its default voice for `SynthesisOptions.language`.
-Without a language, the system model follows the user's language.
-A voice that you pass and that the model does not have is an error of the kind `voiceNotFound`.
+The default voice follows `SynthesisOptions.language`.
+With neither voice nor language specified, the system follows the user's language.
+Unknown voice identifiers cause a `voiceNotFound` error.
 
 ### Options
 
-`SynthesisOptions` has the settings that more than one engine has.
-Each is `nil` by default, which leaves the choice to the model.
+Shared settings in `SynthesisOptions` default to `nil` (the model's choice).
 
 | Option | Meaning |
 | --- | --- |
@@ -162,15 +150,13 @@ let options = SynthesisOptions(rate: 1.25, volume: 0.8, sampleRate: 48_000)
 try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.wav"), options: options)
 ```
 
-The package applies `volume` and `sampleRate` itself, so they work with every model.
-A model applies `rate` and `pitch`, and it states in `capabilities` whether it can.
-An option that the model cannot apply is an error of the kind `unsupportedConfiguration`,
-because a setting that is ignored is a wrong result that nobody sees.
+The synthesizer applies `volume` and `sampleRate` for every model.
+Default sample rates vary by model and voice.
+Check `capabilities` for `rate` and `pitch` support.
+An option that the model cannot apply is an error of the kind
+`unsupportedConfiguration`.
 
-Without `sampleRate`, the audio has the model's own rate,
-which differs between models and between voices.
-
-A setting that only one engine has goes in that model's custom options.
+Use custom options for model-specific settings.
 
 ```swift
 var options = SynthesisOptions()
@@ -179,23 +165,20 @@ options[custom: SystemSpeechSynthesisModel.self] = .init(pitchMultiplier: 1.5)
 
 ### Markup
 
-Plain text needs no wrapper.
-For text with markup, use `SpeechText`.
+Pass plain text directly or use `SpeechText` for markup.
 
 ```swift
 try await synthesizer.speak(.ssml("<speak>One <break time=\"500ms\"/> two.</speak>"))
 ```
 
-A model lists the markup that it accepts in `capabilities.markup`.
-The package defines `plain` and `ssml`,
-and a model with its own syntax, such as tags for pauses, adds a value for it.
-For markup that the model does not accept, synthesis throws an error of the kind `unsupportedMarkup`.
+`capabilities.markup` lists supported formats.
+Models can supplement `plain` and `ssml` with custom syntax, such as pause tags.
+Unsupported formats cause an `unsupportedMarkup` error.
 A model never speaks markup aloud, and it never removes markup without an error.
 
 ### Choose a model
 
-Pass a model to `SpeechSynthesizer`, and install its assets before synthesis.
-The system model needs no files, so its request is always `nil`.
+Install any required assets before synthesis.
 
 ```swift
 let synthesizer = SpeechSynthesizer(model: SystemSpeechSynthesisModel())
@@ -205,14 +188,17 @@ if let request = try await synthesizer.assetInstallationRequest() {
 guard synthesizer.isAvailable else { return }
 ```
 
-Synthesis never downloads.
-A model without its files throws an error of the kind `missingAssets`.
+The system model needs no files, so `assetInstallationRequest()` returns `nil`.
+Synthesis never downloads files.
+Missing files cause a `missingAssets` error.
 
 ### Errors
 
-The package throws `SpeechSynthesisError`, which has a `kind`, a `message`, and an `underlyingError`.
-Cancellation is `CancellationError`.
-An error from your own model, from the file system, or from `AVAudioFile` arrives unchanged.
+For errors such as empty text, the package throws `SpeechSynthesisError`,
+with `kind`, `message`, and `underlyingError` properties.
+Cancellation throws `CancellationError`.
+Errors from custom models, the file system, and `AVAudioFile`
+pass through unchanged.
 
 ```swift
 do {
@@ -224,8 +210,8 @@ do {
 
 ### Command-line tool
 
-`speak` speaks a text aloud, or writes the speech to a file with `--output`.
-Without a text argument, it reads the text from standard input.
+`speak` reads text aloud or writes a file with `--output`.
+Omit the text argument to read standard input.
 
 ```console
 $ swift run speak "Hello, world."
@@ -236,21 +222,18 @@ $ swift run speak status
 $ swift run speak prepare
 ```
 
-`status` reports whether the model can run, and `prepare` installs a model's assets.
-A first argument that is the name of a subcommand selects that subcommand.
-To speak such a word, name the subcommand: `swift run speak synthesize "status"`.
-SIGINT and SIGTERM cancel the command, also while it waits for standard input.
+`status` checks availability and `prepare` installs assets.
+If the first argument names a subcommand, `speak` runs it.
+To say the name, use `swift run speak synthesize "status"`.
+SIGINT and SIGTERM cancel even while `speak` waits for standard input.
 
-Run `swift run speak synthesize --help` for the options of synthesis.
-The command's name is provisional.
+Run `swift run speak synthesize --help` for options.
 
 ## Models
 
 ### System
 
-`SystemSpeechSynthesisModel` uses `AVSpeechSynthesizer`.
-The statements in this section are measurements on macOS 27.0.1 with an Apple M4 Max.
-The package compiles for iOS, and nobody has run it there.
+Measurements cover macOS 27 only (27.0.1 on an Apple M4 Max).
 
 | | |
 | --- | --- |
@@ -260,58 +243,63 @@ The package compiles for iOS, and nobody has run it there.
 | Rate | From 0.56 to 4 times the normal speed for voices such as Samantha; approximate for other voices |
 | Pitch | From 0.5 to 2 times the normal pitch |
 
-**Voices.** The list has the voices that are installed, which differ from one device to the next.
-The user installs voices of a higher quality in the Accessibility settings; an app cannot install them.
-A Personal Voice is in the list only after the user gives the app access,
-which the app requests with `AVSpeechSynthesizer.requestPersonalVoiceAuthorization(completionHandler:)`.
-The package's tests do not use a Personal Voice.
-A voice's identifier is the identifier of its `AVSpeechSynthesisVoice`:
+**Voices.** Installed voices vary by device.
+Only users can install higher-quality voices in Accessibility settings.
+Personal Voice appears only with the user's permission.
+Request access with
+`AVSpeechSynthesizer.requestPersonalVoiceAuthorization(completionHandler:)`.
+Tests don't use Personal Voice.
+
+Voice identifiers match those of `AVSpeechSynthesisVoice`.
 
 ```swift
 let voice = SpeechSynthesizer.Voice(AVSpeechSynthesisVoice(language: "en-GB")!)
 let systemVoice = AVSpeechSynthesisVoice(identifier: voice.id)
 ```
 
-**Rate.** `AVSpeechUtterance` has a rate from 0 through 1 whose meaning depends on the voice:
-at 1, Samantha spoke 4.0 times as fast as normal, and Eddy 11.4 times.
-The model converts `SynthesisOptions.rate` with a table that was measured for Samantha.
-For an exact setting, set `rate` in the model's custom options, which is the utterance's own value.
+**Rate.** `AVSpeechUtterance` rates range from 0 through 1.
+At 1, Samantha spoke at 4.0 times normal speed and Eddy at 11.4 times.
+The model converts `SynthesisOptions.rate` using a table of speeds
+measured for Samantha.
+The custom `rate` option sets the utterance rate directly.
 
-**Volume.** The package applies the gain itself.
-The utterance's own volume is not the same gain for every voice:
-a value of 0.5 gave a gain of 0.25 with Samantha, 0.5 with Fred, and 0.16 with Eddy.
+**Volume.** At an utterance volume of 0.5,
+gain was 0.25 for Samantha, 0.5 for Fred, and 0.16 for Eddy.
 
-**SSML.** The system ignores an utterance's rate and pitch for SSML,
-so `rate` and `pitch` with SSML are an error, also as custom options. Use the `<prosody>` element.
-The system finds a voice that a `<voice>` element names by its identifier.
-For a value that it does not find, such as the name Eddy, it speaks with another voice and reports no error;
-the package cannot detect this.
-A text that names two voices with different sample rates gives audio at the rate of the first voice;
+**SSML.** The system ignores the utterance's rate and pitch,
+so `rate` and `pitch` are errors even as custom options.
+Use `<prosody>`.
+
+For unknown `<voice>` identifiers, including names like Eddy,
+the system silently substitutes another voice.
+The package can't detect the substitution.
+
+A text that names two voices with different sample rates
+gives audio at the rate of the first voice;
 the package resamples the rest.
 
-**The main thread.** The system delivers audio on the main thread.
-Synthesis does not complete while the main thread is blocked.
+**Main thread.** The system delivers audio on the main thread.
+Synthesis can't finish while that thread is blocked.
 
-**Memory.** The system makes audio much faster than real time and does not wait for a reader.
-The model holds the audio that you have not read yet,
-which is 88 kB for each second of speech at 22.05 kHz.
+**Memory.** The system generates speech much faster than real time
+regardless of demand.
+The model buffers unread audio (88 kB per second at 22.05 kHz).
 
-**Cancellation.** `AVSpeechSynthesizer` has no way to stop a write.
-When you cancel, the model releases the synthesizer, and the audio stops arriving.
-A cancellation that the system reports is a `CancellationError` too, and never a short result.
+**Cancellation.** `AVSpeechSynthesizer` can't stop a write.
+Canceling releases the synthesizer, stopping delivery.
+System cancellation also throws `CancellationError` without a partial result.
 
 ### Custom models
 
-Implement `SpeechSynthesisModel` for configuration and `SpeechSynthesisExecutor` for each text.
-The synthesizer checks the text, the markup, and the options,
-calls the executor's `next()` for each piece of audio,
-applies the volume and the sample rate, and handles files, streams, and playback.
+Implement `SpeechSynthesisModel` for configuration
+and `SpeechSynthesisExecutor` for each utterance.
+The synthesizer validates text, markup, and options
+and handles files, streams, and playback.
+It calls `next()` on demand, so you can generate just the audio requested.
+When synthesis stops, it releases the executor.
+Free resources in the executor's deinitializer.
 
-The synthesizer pulls the audio: it calls `next()` only when the caller wants more.
-An executor that makes audio on demand does no work that nobody waits for.
-To stop, the synthesizer releases the executor, so free the engine's resources in its deinitializer.
-
-This model speaks every text as one second of a tone.
+This model generates a one-second tone for any text.
 
 ```swift
 import AnySpeechSynthesizer
@@ -352,30 +340,31 @@ final class ToneExecutor: SpeechSynthesisExecutor {
 let synthesizer = SpeechSynthesizer(model: ToneModel())
 ```
 
-The synthesizer does not know a model's voices, so the model refuses a voice that it does not have.
-A model whose `makeExecutor(for:)` other code can call checks the request with `request.validate(for:)`.
+Your model must reject unknown voice identifiers.
+If callers can invoke `makeExecutor(for:)` directly, use `request.validate(for:)`.
 
-A request has a `delivery`: `incremental` for a stream or playback, and `whole` for a file or one value.
-A model with a mode that needs the whole utterance, such as a choice among several takes,
-uses that mode only when the delivery is `whole`.
+`delivery` is `incremental` for streaming and playback,
+or `whole` for files and single values.
+Reserve modes requiring the entire utterance, such as choosing among takes,
+for `whole`.
 
-A model that needs files reports them in `availability`
-and returns an installation request from `assetInstallationRequest()`.
-A model that has an attribution to show returns it from `attribution`.
+Report required files in `availability`
+and return a request from `assetInstallationRequest()`.
+Provide any credits in `attribution`.
 
 ## Limitations
 
-- The system model is the only engine.
-  Models that run with [MLX](https://github.com/ml-explore/mlx-swift) and a model for hosted services are planned.
-- The package hasn't been run on iOS, and the measurements of the system model are from macOS 27 only.
-- `speak` has tests with an output that the tests control.
-  Nobody has tested what the default output does when the output device changes.
-- Nobody has checked the sound of the output by ear.
-  The tests check the format, the length, and that the speech is not silent.
-- The package does not report the timing of words.
-- The text must be whole before synthesis starts.
-  The package does not take a stream of text, such as the output of a language model.
-- The file method writes Float32 samples to `.wav` and `.caf` files, and not 16-bit integers.
+- Synthesis requires the full text.
+  You can't stream input from a language model.
+- Word timing is unavailable.
+- The package compiles for iOS but hasn't run there.
+- Tests use a controlled output for `speak`.
+  Device changes on the default output are untested.
+- Tests check format, duration, and whether the audio is silent.
+  Nobody has checked sound quality by ear.
+
+[MLX](https://github.com/ml-explore/mlx-swift) models that run downloaded weights
+on the device and a model for hosted services are planned.
 
 ## Development
 
