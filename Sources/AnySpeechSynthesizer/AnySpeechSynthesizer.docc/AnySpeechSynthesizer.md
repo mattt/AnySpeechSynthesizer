@@ -29,6 +29,10 @@ for `AVAudioEngine` or `AVAudioFile`.
 Sample rate and channel count stay constant per utterance.
 ``SynthesisOptions/sampleRate`` overrides the model's sample rate.
 
+``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(Text,_,_)`` and
+``SpeechSynthesizer/speak(_:voice:options:)-(Text,_,_)`` accept text in pieces,
+such as the output of a language model, and speak each sentence when it is complete.
+
 When a model reports word timing, ``SynthesizedAudio/wordMarkers`` gives each word's range in the text
 and the frame where the word starts.
 The value is `nil` for a model that reports none.

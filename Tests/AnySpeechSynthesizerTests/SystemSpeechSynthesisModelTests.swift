@@ -436,6 +436,42 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
+    @Test func aTextInPiecesIsOneSpeechWithMarkersInTheWholeText() async throws {
+        let parts = ["One two ", "three. Fo", "ur five six."]
+        let text = AsyncStream<String> { continuation in
+            for part in parts { continuation.yield(part) }
+            continuation.finish()
+        }
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        let sampleRate = try #require(pieces.first?.samples.sampleRate)
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == sampleRate })
+        var samples = try #require(pieces.first?.samples)
+        var position: AVAudioFramePosition = 0
+        for piece in pieces {
+            #expect(piece.framePosition == position)
+            position += AVAudioFramePosition(piece.samples.frameCount)
+            if piece.framePosition > 0 { samples.append(piece.samples) }
+        }
+        let whole = SynthesizedAudio(
+            samples: samples,
+            framePosition: 0,
+            wordMarkers: pieces.flatMap { $0.wordMarkers ?? [] }
+        )
+        expectSpeech(whole)
+        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "three", "Four", "five", "six"])
+        let positions = try #require(whole.wordMarkers).map(\.framePosition)
+        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "\(positions)")
+        #expect(positions.last.map { $0 < position } == true)
+
+        // The speech is the two sentences, one after the other.
+        let first = try await synthesizer.synthesize("One two three. ")
+        let second = try await synthesizer.synthesize("Four five six.")
+        #expect(samples.frameCount == first.samples.frameCount + second.samples.frameCount)
+        // The fourth word is where it is in the second sentence alone, after the first sentence.
+        let alone = try #require(second.wordMarkers?.first?.framePosition)
+        #expect(positions.dropFirst(3).first == AVAudioFramePosition(first.samples.frameCount) + alone)
+    }
+
     @Test func aDirectCallChecksTheRequestAsTheSynthesizerDoes() async throws {
         let model = SystemSpeechSynthesisModel()
         func refuse(_ kind: SpeechSynthesisError.Kind, _ request: SpeechSynthesisRequest) async {

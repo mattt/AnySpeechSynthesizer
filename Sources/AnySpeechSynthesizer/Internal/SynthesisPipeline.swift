@@ -1,6 +1,11 @@
 import AVFoundation
 
-/// One run of a model: the checks, the executor, and the conversion of its audio.
+/// The speech of one text: the checks, the executors, and the conversion of their audio.
+///
+/// A text that the caller gives whole has one executor.
+/// A text that arrives in pieces has one executor for each segment of a ``SentenceSplitter``, one after the other.
+/// All the executors share one timeline, so the positions of the frames and of the word markers
+/// continue from one segment to the next.
 ///
 /// The pipeline applies the options that are the package's work,
 /// which are the volume and the sample rate, and counts the frames.
@@ -8,11 +13,34 @@ import AVFoundation
 /// the rate of ``SynthesisOptions/sampleRate``, or the rate of the executor's first piece.
 /// A piece at another rate is resampled, so a run whose engine changes its rate keeps one format.
 struct SynthesisPipeline {
+    /// Returns the next piece of a text, or `nil` after the last piece.
+    typealias TextReader = (isolated (any Actor)?) async throws -> String?
+
+    /// The text of a stream of speech.
+    enum Source: Sendable {
+        /// A text that the caller gave whole.
+        case request(SpeechSynthesisRequest)
+        /// A plain text that arrives in pieces. Each iteration of the stream makes a new reader.
+        case pieces(
+            voice: SpeechSynthesizer.Voice?,
+            options: SynthesisOptions,
+            makeReader: @Sendable () -> TextReader
+        )
+    }
+
     let model: any SpeechSynthesisModel
-    let request: SpeechSynthesisRequest
+    /// The voice, the options, and the delivery of every executor's request.
+    private let template: SpeechSynthesisRequest
+
+    /// The texts that wait for an executor, with their offsets in the whole text in UTF-16 code units.
+    private var segments: [(text: SpeechText, offset: Int)] = []
+    /// The reader of a text that arrives in pieces, until the text ends.
+    private var reader: TextReader?
+    private var splitter = SentenceSplitter()
+    /// Whether the text had a segment to speak.
+    private var hasText = false
 
     private var executor: (any SpeechSynthesisExecutor)?
-    private var isStarted = false
     private var isFinished = false
     /// Whether the executor has returned its last piece.
     private var inputIsEnded = false
@@ -35,21 +63,47 @@ struct SynthesisPipeline {
     /// A run without markers holds no piece.
     private var held: SynthesizedAudio?
 
-    init(model: any SpeechSynthesisModel, request: SpeechSynthesisRequest) {
+    init(model: any SpeechSynthesisModel, source: Source) {
         self.model = model
-        self.request = request
+        switch source {
+        case .request(let request):
+            template = request
+            segments = [(request.text, 0)]
+        case .pieces(let voice, let options, let makeReader):
+            template = SpeechSynthesisRequest(
+                text: SpeechText(""),
+                voice: voice,
+                options: options,
+                delivery: .incremental
+            )
+            reader = makeReader()
+        }
+    }
+
+    /// Returns the next text for an executor, or `nil` when the text has ended.
+    private mutating func nextSegment(
+        isolation actor: isolated (any Actor)?
+    ) async throws -> (text: SpeechText, offset: Int)? {
+        while true {
+            if !segments.isEmpty { return segments.removeFirst() }
+            guard let reader else { return nil }
+            var new: [SentenceSplitter.Segment] = []
+            if let text = try await reader(actor) {
+                new = splitter.add(text)
+            } else {
+                self.reader = nil
+                new = splitter.finish().map { [$0] } ?? []
+            }
+            // A reader can return from a long wait after the task was cancelled.
+            try Task.checkCancellation()
+            segments += new.map { (SpeechText($0.text), $0.offset) }
+        }
     }
 
     /// Returns the next piece of speech, or `nil` after the last.
     mutating func next(isolation actor: isolated (any Actor)?) async throws -> SynthesizedAudio? {
         guard !isFinished else { return nil }
         do {
-            if !isStarted {
-                isStarted = true
-                try Task.checkCancellation()
-                try request.validate(for: model.capabilities)
-                executor = try await model.makeExecutor(for: request)
-            }
             while true {
                 try Task.checkCancellation()
                 if let samples = try timeline?.pull() {
@@ -67,7 +121,22 @@ struct SynthesisPipeline {
                     }
                     return nil
                 }
-                guard let executor else { return nil }
+                guard let executor else {
+                    guard let segment = try await nextSegment(isolation: actor) else {
+                        guard hasText else { throw SpeechSynthesisError.invalidText("The text is empty.") }
+                        inputIsEnded = true
+                        timeline?.finishInput()
+                        continue
+                    }
+                    var request = template
+                    request.text = segment.text
+                    try request.validate(for: model.capabilities)
+                    hasText = true
+                    textOffset = segment.offset
+                    executorStart = inputDuration
+                    self.executor = try await model.makeExecutor(for: request)
+                    continue
+                }
                 let samples = try await executor.next()
                 // An executor can return from a long call after the task was cancelled.
                 try Task.checkCancellation()
@@ -84,15 +153,18 @@ struct SynthesisPipeline {
                     }
                 }
                 guard var samples else {
-                    inputIsEnded = true
                     // Release the executor now, so that the engine frees its resources.
                     self.executor = nil
-                    timeline?.finishInput()
+                    // The next segment can arrive much later, so the audio of this one does not wait for it.
+                    if let last = held, reader != nil || !segments.isEmpty {
+                        held = nil
+                        return release(last, isLast: true)
+                    }
                     continue
                 }
                 try check(samples)
                 guard samples.frameCount > 0 else { continue }
-                if let volume = request.options.volume, volume != 1 {
+                if let volume = template.options.volume, volume != 1 {
                     samples.scale(by: Float(volume))
                 }
                 inputDuration += Double(samples.frameCount) / samples.sampleRate
@@ -124,17 +196,21 @@ struct SynthesisPipeline {
         return held.map { release($0, isLast: false) }
     }
 
-    /// Adds the markers of a piece to it: those before the end of the piece, or all of them for the last piece.
+    /// Adds the markers of a piece to it: those before the end of the piece,
+    /// or all of them for the last piece of an executor.
     ///
     /// A marker's time is in seconds of the engine's audio, so the frame is correct at any output rate.
+    /// A marker after the last frame of the last piece gets that frame,
+    /// so every marker is in the audio that the stream has returned.
     private mutating func release(_ audio: SynthesizedAudio, isLast: Bool) -> SynthesizedAudio {
         let end = audio.framePosition + AVAudioFramePosition(audio.samples.frameCount)
         let rate = audio.samples.sampleRate
         var taken: [SynthesizedAudio.WordMarker] = []
         var kept: [SpeechSynthesisWordMarker] = []
         for marker in markers {
-            let frame = AVAudioFramePosition((marker.time * rate).rounded())
-            if isLast || frame < end {
+            var frame = AVAudioFramePosition((marker.time * rate).rounded())
+            if isLast { frame = min(frame, end - 1) }
+            if frame < end {
                 taken.append(SynthesizedAudio.WordMarker(textRange: marker.textRange, framePosition: frame))
             } else {
                 kept.append(marker)
@@ -160,7 +236,7 @@ struct SynthesisPipeline {
                 )
             }
         } else {
-            let sampleRate = request.options.sampleRate ?? samples.sampleRate
+            let sampleRate = template.options.sampleRate ?? samples.sampleRate
             // The format's initializer checks the rate of the option too.
             _ = try PCM.floatFormat(
                 sampleRate: sampleRate,

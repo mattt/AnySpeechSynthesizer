@@ -122,7 +122,7 @@ struct WordMarkerTests {
         )
     }
 
-    @Test func aMarkerAfterTheEndOfTheAudioIsInTheLastPiece() async throws {
+    @Test func aMarkerAfterTheEndOfTheAudioGetsTheLastFrame() async throws {
         var model = FakeModel(pieceCount: 2, pieceLength: 1_000, sampleRate: 24_000)
         model.markers = [
             [
@@ -134,7 +134,7 @@ struct WordMarkerTests {
         #expect(
             pieces.map(\.wordMarkers) == [
                 [Marker(textRange: 4 ..< 5, framePosition: 0)],
-                [Marker(textRange: 0 ..< 3, framePosition: 120_000)],
+                [Marker(textRange: 0 ..< 3, framePosition: 1_999)],
             ]
         )
     }

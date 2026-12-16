@@ -1,0 +1,300 @@
+import AVFoundation
+import Foundation
+import Testing
+
+@testable import AnySpeechSynthesizer
+
+/// An error that only a test's text throws.
+private struct TextError: Error, Equatable {}
+
+/// Tests of how a text that arrives in pieces is cut.
+@Suite struct SentenceSplitterTests {
+    typealias Segment = SentenceSplitter.Segment
+
+    /// Gives a text to a splitter in pieces, and returns every segment.
+    func segments(of pieces: [String]) -> [Segment] {
+        var splitter = SentenceSplitter()
+        var segments = pieces.flatMap { splitter.add($0) }
+        if let last = splitter.finish() { segments.append(last) }
+        return segments
+    }
+
+    @Test func aSentenceIsCompleteWhenTheNextOneStarts() {
+        var splitter = SentenceSplitter()
+        #expect(splitter.add("Hello world.").isEmpty)
+        // Whitespace after a sentence is not the start of the next sentence.
+        #expect(splitter.add(" ").isEmpty)
+        #expect(splitter.add("How are") == [Segment(text: "Hello world. ", offset: 0)])
+        #expect(splitter.add(" you? Fine") == [Segment(text: "How are you? ", offset: 13)])
+        #expect(splitter.finish() == Segment(text: "Fine", offset: 26))
+        #expect(splitter.finish() == nil)
+    }
+
+    @Test func aNumberThatGrowsIsNotCut() {
+        #expect(
+            segments(of: ["It costs 3.", "50 today. ", "Buy it."]) == [
+                Segment(text: "It costs 3.50 today. ", offset: 0),
+                Segment(text: "Buy it.", offset: 21),
+            ]
+        )
+    }
+
+    @Test func theSegmentsAreTheSameForAnyPieces() {
+        let text = "One two three. Four five six! Seven? Eight nine\nten. \u{1F600} Eleven."
+        let whole = segments(of: [text])
+        #expect(whole.map(\.text).joined() == text)
+        #expect(whole.count == 6, "\(whole)")
+        // The offsets count UTF-16 code units of the text.
+        for segment in whole {
+            let start = String.Index(utf16Offset: segment.offset, in: text)
+            #expect(text[start...].hasPrefix(segment.text))
+        }
+        #expect(segments(of: text.map { String($0) }) == whole)
+        #expect(
+            segments(of: text.split(separator: " ", omittingEmptySubsequences: false).map { $0 + " " }).dropLast()
+                == whole.dropLast()
+        )
+    }
+
+    @Test func textThatDoesNotEndASentenceIsCutAtASpace() {
+        let words = (0 ..< 200).map { "word\($0)" }
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for word in words {
+            segments += splitter.add(word + " ")
+            // The splitter never keeps more than the limit.
+        }
+        #expect(segments.count >= 4)
+        #expect(segments.allSatisfy { $0.text.count <= SentenceSplitter.maximumLength })
+        #expect(segments.allSatisfy { $0.text.count > SentenceSplitter.maximumLength - 10 })
+        #expect(segments.allSatisfy { $0.text.hasSuffix(" ") && $0.text.hasPrefix("word") })
+        if let last = splitter.finish() { segments.append(last) }
+        #expect(segments.map(\.text).joined() == words.map { $0 + " " }.joined())
+        #expect(zip(segments, segments.dropFirst()).allSatisfy { $0.offset + $0.text.utf16.count == $1.offset })
+    }
+
+    @Test func textWithoutASpaceIsCutAtTheLimit() {
+        let segments = segments(of: [String(repeating: "a", count: 650)])
+        #expect(segments.map(\.text.count) == [300, 300, 50])
+        #expect(segments.map(\.offset) == [0, 300, 600])
+    }
+
+    @Test func whitespaceIsNotASegment() {
+        #expect(segments(of: ["  ", "\n", " "]).isEmpty)
+        #expect(segments(of: []).isEmpty)
+        // A line with only whitespace is not spoken, and the offset of the text after it counts the line.
+        #expect(segments(of: ["  \n One."]) == [Segment(text: " One.", offset: 3)])
+    }
+}
+
+/// Tests of what the synthesizer does with a text that arrives in pieces, for any model.
+@Suite(.timeLimit(.minutes(1)))
+struct TextPiecesTests {
+    typealias Marker = SynthesizedAudio.WordMarker
+
+    /// A text that a test gives in pieces.
+    func text(_ pieces: [String]) -> AsyncStream<String> {
+        AsyncStream { continuation in
+            for piece in pieces { continuation.yield(piece) }
+            continuation.finish()
+        }
+    }
+
+    /// A model that speaks each text as 100 frames for each UTF-16 code unit, in pieces of 250 frames,
+    /// with a marker for the whole text at its first frame.
+    func model(sampleRate: Double = 10_000, markers: Bool = true) -> FakeModel {
+        var model = FakeModel()
+        model.speech = { request in
+            let count = request.text.string.utf16.count
+            let tone = TestAudio.tone(frameCount: count * 100, sampleRate: sampleRate)
+            let pieces = stride(from: 0, to: tone.count, by: 250).map { start in
+                AudioSamples(Array(tone[start ..< min(start + 250, tone.count)]), sampleRate: sampleRate)
+            }
+            return (pieces, markers ? [[SpeechSynthesisWordMarker(textRange: 0 ..< count, time: 0)]] : nil)
+        }
+        return model
+    }
+
+    @Test func eachSentenceIsOneRunWithTheSameVoiceAndOptions() async throws {
+        let model = model()
+        let options = SynthesisOptions(rate: 1.5, volume: 0.5)
+        let voice = SpeechSynthesizer.Voice(id: "two")
+        let stream = SpeechSynthesizer(model: model)
+            .streamSynthesis(of: text(["One t", "wo. Thr", "ee four.", " Five"]), voice: voice, options: options)
+        _ = try await TestAudio.collect(stream)
+
+        #expect(model.log.requests.map(\.text.string) == ["One two. ", "Three four. ", "Five"])
+        #expect(model.log.requests.allSatisfy { $0.voice == voice && $0.options == options })
+        #expect(model.log.requests.allSatisfy { $0.delivery == .incremental })
+        #expect(model.log.released == 3)
+    }
+
+    @Test(arguments: [nil, 48_000.0, 8_000.0])
+    func theSpeechIsOneTimeline(sampleRate: Double?) async throws {
+        let model = model()
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(
+            of: text(["One two. ", "Three four. Five"]),
+            options: SynthesisOptions(sampleRate: sampleRate)
+        )
+        let pieces = try await TestAudio.collect(stream)
+        let rate = sampleRate ?? 10_000
+
+        // The pieces follow each other, at one rate, for the length of the three runs: 25 code units.
+        #expect(pieces.allSatisfy { $0.samples.sampleRate == rate })
+        var position: AVAudioFramePosition = 0
+        for piece in pieces {
+            #expect(piece.framePosition == position)
+            position += AVAudioFramePosition(piece.samples.frameCount)
+        }
+        #expect(position == AVAudioFramePosition(0.25 * rate))
+
+        // A marker's range is in the whole text, and its frame is where its run starts in the whole speech.
+        let expected = [(0 ..< 9, 0.0), (9 ..< 21, 0.09), (21 ..< 25, 0.21)].map { range, time in
+            Marker(textRange: range, framePosition: AVAudioFramePosition((time * rate).rounded()))
+        }
+        #expect(pieces.flatMap { $0.wordMarkers ?? [] } == expected)
+        let whole = "One two. Three four. Five"
+        #expect(
+            expected.map { $0.range(in: whole).map { String(whole[$0]) } } == ["One two. ", "Three four. ", "Five"]
+        )
+        for piece in pieces {
+            for marker in piece.wordMarkers ?? [] {
+                #expect(marker.framePosition < piece.framePosition + AVAudioFramePosition(piece.samples.frameCount))
+            }
+        }
+    }
+
+    @Test func theAudioIsTheAudioOfTheRunsInOrder() async throws {
+        let model = model(markers: false)
+        let pieces = try await TestAudio.collect(
+            SpeechSynthesizer(model: model).streamSynthesis(of: text(["One. Two. ", "Three."]))
+        )
+        #expect(pieces.allSatisfy { $0.wordMarkers == nil })
+        let expected = [5, 5, 6].flatMap { TestAudio.tone(frameCount: $0 * 100, sampleRate: 10_000) }
+        #expect(pieces.flatMap { $0.samples.channels[0] } == expected)
+    }
+
+    @Test(arguments: [true, false])
+    func aSentenceIsSpokenBeforeTheTextEnds(markers: Bool) async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let stream = SpeechSynthesizer(model: model(markers: markers)).streamSynthesis(of: text)
+        let (audio, audioContinuation) = AsyncStream.makeStream(of: SynthesizedAudio.self)
+        let reader = Task {
+            for try await piece in stream { audioContinuation.yield(piece) }
+            audioContinuation.finish()
+        }
+        continuation.yield("One. Tw")
+
+        // All the audio of the first sentence arrives while the text is open: 5 code units are 500 frames.
+        let first = Task<Int, any Error> {
+            var count = 0
+            for await piece in audio {
+                count += piece.samples.frameCount
+                if count >= 500 { break }
+            }
+            return count
+        }
+        #expect(try await TestAudio.result(of: first).get() == 500)
+
+        continuation.yield("o.")
+        continuation.finish()
+        _ = try await TestAudio.result(of: reader).get()
+    }
+
+    @Test(arguments: [[], ["  ", "\n"]])
+    func aTextWithNothingToSpeakIsAnError(pieces: [String]) async throws {
+        let model = model()
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text(pieces))
+        await TestAudio.expectError(.invalidText, from: Task { try await TestAudio.collect(stream) })
+        #expect(model.log.requests.isEmpty)
+    }
+
+    @Test func anErrorOfTheTextEndsTheStreamAfterTheAudioBeforeIt() async throws {
+        let text = AsyncThrowingStream<String, any Error> { continuation in
+            continuation.yield("One. Two")
+            continuation.finish(throwing: TextError())
+        }
+        let model = model()
+        var iterator = SpeechSynthesizer(model: model).streamSynthesis(of: text).makeAsyncIterator()
+        var frameCount = 0
+        let error = await #expect(throws: TextError.self) {
+            while let piece = try await iterator.next() { frameCount += piece.samples.frameCount }
+        }
+        #expect(error == TextError())
+        #expect(frameCount == 500)
+        #expect(model.log.requests.map(\.text.string) == ["One. "])
+        #expect(try await iterator.next() == nil)
+    }
+
+    @Test func anErrorOfTheModelEndsTheStream() async throws {
+        let model = model()
+        let stream = SpeechSynthesizer(model: model)
+            .streamSynthesis(of: text(["One. Two."]), voice: SpeechSynthesizer.Voice(id: "nobody"))
+        await TestAudio.expectError(.voiceNotFound, from: Task { try await TestAudio.collect(stream) })
+        #expect(model.log.requests.count == 1)
+    }
+
+    @Test func cancellationEndsAWaitForText() async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let model = model()
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text)
+        let (audio, audioContinuation) = AsyncStream.makeStream(of: SynthesizedAudio.self)
+        let reader = Task {
+            for try await piece in stream { audioContinuation.yield(piece) }
+        }
+        continuation.yield("One. Tw")
+        // Wait for the audio of the first sentence, so that the stream waits for more text.
+        let first = Task<Int, any Error> {
+            var count = 0
+            for await piece in audio {
+                count += piece.samples.frameCount
+                if count >= 500 { break }
+            }
+            return count
+        }
+        _ = await TestAudio.result(of: first)
+        try await TestAudio.wait { model.log.released == 1 }
+
+        reader.cancel()
+        let result = await TestAudio.result(of: reader)
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(model.log.requests.count == 1)
+        continuation.finish()
+    }
+
+    @Test func eachIterationReadsTheTextAgain() async throws {
+        let model = model()
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: ["One. ", "Two."].async)
+        let first = try await TestAudio.collect(stream)
+        let second = try await TestAudio.collect(stream)
+        #expect(first == second)
+        #expect(model.log.requests.map(\.text.string) == ["One. ", "Two.", "One. ", "Two."])
+    }
+
+    @Test func playbackPlaysEveryFrameOfATextInPieces() async throws {
+        let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text(["One. ", "Two. Three."]))
+        let output = FakeOutput(.plays)
+        let play = Task { try await SpeechPlayer.play(stream, through: output) }
+        _ = try await TestAudio.result(of: play).get()
+        #expect(output.scheduled.reduce(0, +) == 1_600)
+        #expect(output.sampleRate == 10_000)
+    }
+}
+
+/// A sequence that can be iterated more than once, for a test.
+private struct ArraySequence: AsyncSequence, Sendable {
+    typealias Element = String
+    let elements: [String]
+
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(elements: elements[...]) }
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var elements: ArraySlice<String>
+        mutating func next() async -> String? { elements.popFirst() }
+    }
+}
+
+extension Array where Element == String {
+    /// The elements as an asynchronous sequence that each iteration reads from its start.
+    fileprivate var async: ArraySequence { ArraySequence(elements: self) }
+}

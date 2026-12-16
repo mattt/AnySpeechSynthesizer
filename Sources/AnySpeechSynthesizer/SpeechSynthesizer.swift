@@ -250,6 +250,64 @@ public struct SpeechSynthesizer: Sendable {
         streamSynthesis(of: SpeechText(text), voice: voice, options: options)
     }
 
+    /// Speaks a plain text that arrives in pieces, such as the output of a language model,
+    /// and returns the speech while the text still arrives.
+    ///
+    /// Each element of the sequence is the next part of the text, not all of the text so far.
+    /// The elements can end anywhere, also inside a word:
+    ///
+    /// ```swift
+    /// let (text, continuation) = AsyncStream.makeStream(of: String.self)
+    /// Task {
+    ///     for try await audio in synthesizer.streamSynthesis(of: text) {
+    ///         enqueue(try audio.makeBuffer())
+    ///     }
+    /// }
+    /// continuation.yield("The answer is for")
+    /// continuation.yield("ty-two. Do you want")
+    /// continuation.yield(" to know why?")
+    /// continuation.finish()
+    /// ```
+    ///
+    /// The synthesizer speaks one sentence at a time, each in a run of the model with the same voice and options.
+    /// It speaks a sentence when the start of the next sentence has arrived, or when the text ends,
+    /// because the last sentence so far can still grow.
+    /// Text of more than 300 characters that does not end a sentence is cut at a space.
+    /// A sentence is what Foundation finds for the current locale,
+    /// so an abbreviation with a period can end a run early.
+    /// The text is plain: markup such as SSML cannot be cut safely.
+    ///
+    /// The stream is one speech: ``SynthesizedAudio/framePosition`` continues from one sentence to the next,
+    /// all the pieces have one sample rate and channel count,
+    /// and the range of a word marker is in all of the text, in the order in which it arrived.
+    ///
+    /// The stream asks for the next element only when it needs more text.
+    /// An error of the sequence ends the stream with that error, after the audio of the sentences before it.
+    /// A text with nothing to speak is an error of the kind ``SpeechSynthesisError/Kind/invalidText``,
+    /// when the sequence ends.
+    /// To stop, stop iterating or cancel the task.
+    /// Each iteration of the stream iterates the sequence again,
+    /// so iterate the stream once when the sequence can be read once.
+    ///
+    /// - Parameters:
+    ///   - text: The parts of the text, in order.
+    ///   - voice: The voice to speak with, or `nil` for the model's default voice.
+    ///   - options: Options for every sentence, such as the rate and the volume.
+    /// - Returns: A stream that reads the text and starts the model when you iterate it.
+    public func streamSynthesis<Text: AsyncSequence & Sendable>(
+        of text: Text,
+        voice: Voice? = nil,
+        options: SynthesisOptions = SynthesisOptions()
+    ) -> SynthesisStream where Text.Element == String {
+        SynthesisStream(
+            model: model,
+            source: .pieces(voice: voice, options: options) {
+                var iterator = text.makeAsyncIterator()
+                return { actor in try await iterator.next(isolation: actor) }
+            }
+        )
+    }
+
     // MARK: - Playback
 
     /// Speaks a text through the default audio output, and returns when the speech has played.
@@ -304,6 +362,30 @@ public struct SpeechSynthesizer: Sendable {
         try await speak(SpeechText(text), voice: voice, options: options)
     }
 
+    /// Speaks a plain text that arrives in pieces through the default audio output,
+    /// and returns when the speech has played.
+    ///
+    /// Playback starts when the first sentence is complete, while the rest of the text still arrives.
+    /// See ``streamSynthesis(of:voice:options:)-(Text,_,_)`` for how the text is cut,
+    /// and ``speak(_:voice:options:)-(SpeechText,_,_)`` for cancellation and the audio session.
+    /// When the text arrives more slowly than it is spoken, the speech has silence between sentences.
+    ///
+    /// - Parameters:
+    ///   - text: The parts of the text, in order.
+    ///   - voice: The voice to speak with, or `nil` for the model's default voice.
+    ///   - options: Options for every sentence, such as the rate and the volume.
+    /// - Throws: A ``SpeechSynthesisError``, an error from the model or from the sequence, or `CancellationError`.
+    nonisolated(nonsending) public func speak<Text: AsyncSequence & Sendable>(
+        _ text: Text,
+        voice: Voice? = nil,
+        options: SynthesisOptions = SynthesisOptions()
+    ) async throws where Text.Element == String {
+        try await SpeechPlayer.play(
+            streamSynthesis(of: text, voice: voice, options: options),
+            through: EngineSpeechOutput()
+        )
+    }
+
     private func stream(
         _ text: SpeechText,
         voice: Voice?,
@@ -312,7 +394,7 @@ public struct SpeechSynthesizer: Sendable {
     ) -> SynthesisStream {
         SynthesisStream(
             model: model,
-            request: SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: delivery)
+            source: .request(SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: delivery))
         )
     }
 }

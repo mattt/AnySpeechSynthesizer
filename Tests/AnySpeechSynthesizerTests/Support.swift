@@ -164,6 +164,9 @@ struct FakeModel: SpeechSynthesisModel {
     /// The word markers that an executor reports after each of its calls, or `nil` for a model that gives none.
     /// The element after the last piece's is for the call that returns the end.
     var markers: [[SpeechSynthesisWordMarker]]?
+    /// The pieces and the markers for one request, for a model whose audio depends on the text.
+    var speech:
+        (@Sendable (SpeechSynthesisRequest) -> (pieces: [AudioSamples], markers: [[SpeechSynthesisWordMarker]]?))?
     let log = Log()
 
     /// A model whose executor returns a number of pieces of a tone.
@@ -186,8 +189,15 @@ struct FakeModel: SpeechSynthesisModel {
         if let voice = request.voice, !["one", "two"].contains(voice.id) {
             throw SpeechSynthesisError.voiceNotFound("The model has no voice with the identifier \(voice.id).")
         }
-        let executor = Executor(pieces: pieces, failure: failure, delay: delay, blocksAfter: blocksAfter, log: log)
-        executor.markers = markers
+        let speech = speech?(request)
+        let executor = Executor(
+            pieces: speech?.pieces ?? pieces,
+            failure: failure,
+            delay: delay,
+            blocksAfter: blocksAfter,
+            log: log
+        )
+        executor.markers = speech.map(\.markers) ?? markers
         return executor
     }
 

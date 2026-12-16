@@ -5,6 +5,7 @@ import AVFoundation
 /// ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(SpeechText,_,_)`` returns this type.
 /// The stream does no work until you iterate it.
 /// Each iteration makes a new executor and speaks the text from its start.
+/// For a text in pieces, each iteration iterates the sequence of the text again.
 ///
 /// The stream checks the request when the first piece is asked for,
 /// so an empty text or an unknown voice is an error from the first iteration step.
@@ -28,11 +29,11 @@ public struct SynthesisStream: AsyncSequence, Sendable {
     public typealias Failure = any Error
 
     let model: any SpeechSynthesisModel
-    let request: SpeechSynthesisRequest
+    let source: SynthesisPipeline.Source
 
     /// Creates an iterator with a new executor that speaks the text from its start.
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(pipeline: SynthesisPipeline(model: model, request: request))
+        AsyncIterator(pipeline: SynthesisPipeline(model: model, source: source))
     }
 
     /// Asks the model for audio and returns it in the stream's format.

@@ -111,6 +111,35 @@ Models differ on whether a word includes adjacent punctuation.
 To attach late markers, a stream with markers holds each piece
 until the model returns the next.
 
+### Speak text as it arrives
+
+`speak` and `streamSynthesis(of:)` also accept text in pieces,
+such as the output of a language model.
+Pass any `AsyncSequence` of strings.
+
+```swift
+let (text, continuation) = AsyncStream.makeStream(of: String.self)
+let speech = Task { try await synthesizer.speak(text) }
+
+continuation.yield("The answer is for")
+continuation.yield("ty-two. Do you want")
+continuation.yield(" to know why?")
+continuation.finish()
+try await speech.value
+```
+
+Each element is the next part of the text, not all of the text so far.
+Elements can end anywhere, even inside a word.
+The synthesizer speaks one sentence at a time, with the same voice and options.
+It starts a sentence when the next one begins or the text ends,
+and cuts text that runs past 300 characters without ending a sentence at a space.
+The text must be plain.
+
+The result is one utterance.
+`framePosition` continues across sentences, the format stays constant,
+and marker ranges refer to all the text received, in order.
+An error from the sequence ends the stream after the audio of earlier sentences.
+
 ### Play speech
 
 `speak` streams to the default audio output and returns when playback finishes.
@@ -388,6 +417,8 @@ If callers can invoke `makeExecutor(for:)` directly, use `request.validate(for:)
 or `whole` for files and single values.
 Reserve modes requiring the entire utterance, such as choosing among takes,
 for `whole`.
+For text in pieces, the synthesizer creates one executor per sentence,
+each with `incremental` delivery.
 
 Report required files in `availability`
 and return a request from `assetInstallationRequest()`.
@@ -395,8 +426,10 @@ Provide any credits in `attribution`.
 
 ## Limitations
 
-- Synthesis requires the full text.
-  You can't stream input from a language model.
+- Text in pieces is spoken sentence by sentence.
+  Each sentence is a separate run of the model, so intonation doesn't carry across sentences,
+  and an abbreviation with a period can end a run early.
+- The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

@@ -36,6 +36,17 @@ private func readmeWordMarkers(synthesizer: SpeechSynthesizer) async throws {
     }
 }
 
+private func readmeTextInPieces(synthesizer: SpeechSynthesizer) async throws {
+    let (text, continuation) = AsyncStream.makeStream(of: String.self)
+    let speech = Task { try await synthesizer.speak(text) }
+
+    continuation.yield("The answer is for")
+    continuation.yield("ty-two. Do you want")
+    continuation.yield(" to know why?")
+    continuation.finish()
+    try await speech.value
+}
+
 private func readmeEnqueue(_ buffer: AVAudioPCMBuffer, on player: AVAudioPlayerNode) {
     player.scheduleBuffer(buffer, completionHandler: nil)
 }
