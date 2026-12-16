@@ -210,7 +210,8 @@ public struct SpeechSynthesisRequest: Sendable, Equatable {
 /// A piece can have any number of frames.
 /// An engine normally keeps one sample rate.
 /// When an engine changes its rate during a run, as the system does for SSML with two voices,
-/// the synthesizer resamples the later pieces to the rate of the first.
+/// the synthesizer resamples the pieces to one rate:
+/// the rate of ``SynthesisOptions/sampleRate``, or the rate of the first piece.
 public protocol SpeechSynthesisExecutor: Sendable {
     /// Returns the next piece of speech, or `nil` after the last piece.
     ///

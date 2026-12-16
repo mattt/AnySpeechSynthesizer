@@ -54,6 +54,8 @@ then creates an empty temporary file alongside the destination.
 Missing or unwritable directories cause an immediate error.
 On failure or cancellation, the synthesizer removes the temporary file
 and preserves the destination.
+The last cancellation check comes after the temporary file closes,
+just before it replaces the destination.
 
 ### Synthesize in memory
 
@@ -67,6 +69,7 @@ print(audio.duration, audio.samples.sampleRate)
 `SynthesizedAudio` stores immutable Float32 `samples`, one array per channel.
 `makeBuffer()` copies the samples into a new `AVAudioPCMBuffer`
 for `AVAudioEngine` or `AVAudioFile`.
+It throws if a buffer can't hold the audio.
 
 ### Stream audio
 
@@ -74,7 +77,7 @@ Call `streamSynthesis(of:)` to play or send audio during synthesis.
 
 ```swift
 for try await audio in synthesizer.streamSynthesis(of: chapter) {
-    enqueue(audio.makeBuffer())
+    enqueue(try audio.makeBuffer())
 }
 ```
 
@@ -102,8 +105,8 @@ Starting the engine can activate the session.
 For pauses, other outputs, or mixing, schedule buffers on your own player.
 With `AVAudioPlayerNode`, call `scheduleBuffer(_:completionHandler:)`
 from a synchronous function.
-The asynchronous form of that method returns after the buffer has played,
-so a loop that awaits it leaves a gap between the pieces.
+The asynchronous form returns only when the player has consumed the buffer,
+so a loop that awaits it schedules each piece too late and can leave gaps.
 
 ### Choose a voice
 
@@ -119,7 +122,8 @@ try await synthesizer.speak("Mind the gap.", voice: british)
 ```
 
 `supports(_:)` compares language components, so an `en-GB` voice supports `en`.
-`Locale.Language` values are equal only when their identifiers are the same.
+`Locale.Language` equality requires every component to match,
+so `en` doesn't equal `en-GB`.
 
 Each model selects voices by identifier alone.
 If you know the identifier, create the voice directly.
@@ -153,8 +157,9 @@ try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.wav"), opti
 The synthesizer applies `volume` and `sampleRate` for every model.
 Default sample rates vary by model and voice.
 Check `capabilities` for `rate` and `pitch` support.
-An option that the model cannot apply is an error of the kind
-`unsupportedConfiguration`.
+A `rate` or `pitch` that the model can't apply, or a value out of range,
+causes an `unsupportedConfiguration` error.
+A `language` without a voice causes an `unsupportedLanguage` error.
 
 Use custom options for model-specific settings.
 
@@ -174,7 +179,9 @@ try await synthesizer.speak(.ssml("<speak>One <break time=\"500ms\"/> two.</spea
 `capabilities.markup` lists supported formats.
 Models can supplement `plain` and `ssml` with custom syntax, such as pause tags.
 Unsupported formats cause an `unsupportedMarkup` error.
-A model never speaks markup aloud, and it never removes markup without an error.
+Text in an unsupported format is never spoken, with or without its markup.
+Plain text has no markup: models don't obey tags in it,
+and each model decides how to speak them.
 
 ### Choose a model
 
@@ -274,9 +281,9 @@ For unknown `<voice>` identifiers, including names like Eddy,
 the system silently substitutes another voice.
 The package can't detect the substitution.
 
-A text that names two voices with different sample rates
-gives audio at the rate of the first voice;
-the package resamples the rest.
+When a text names voices with different sample rates,
+the first voice sets the rate unless you set `sampleRate`.
+The package resamples the rest.
 
 **Main thread.** The system delivers audio on the main thread.
 Synthesis can't finish while that thread is blocked.

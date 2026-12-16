@@ -210,8 +210,8 @@ public struct SpeechSynthesizer: Sendable {
     ///
     /// To play the pieces on an `AVAudioPlayerNode`, schedule each buffer and do not wait for it:
     /// call `scheduleBuffer(_:completionHandler:)` from a synchronous function.
-    /// The asynchronous form of that method returns after the buffer has played,
-    /// so a loop that awaits it leaves a gap between the pieces.
+    /// The asynchronous form of that method returns only when the player has consumed the buffer,
+    /// so a loop that awaits it schedules each piece too late and can leave gaps.
     ///
     /// Connect an `AVAudioPlayerNode` with the format of the first buffer, or set
     /// ``SynthesisOptions/sampleRate`` so that you know the format before the stream starts.

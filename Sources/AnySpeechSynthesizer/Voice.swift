@@ -136,8 +136,9 @@ extension SpeechSynthesizer {
         /// A script that an identifier does not state is the usual script of the language and region,
         /// so `zh-Hans` matches a voice for `zh-CN`.
         ///
-        /// `Locale.Language` values are equal only when their identifiers are the same,
-        /// so use this method, and not `languages.contains(_:)`, to choose voices for a user's language.
+        /// `Locale.Language` values are equal only when every component is the same:
+        /// `en-GB` is equal to `en_GB`, and `en` is not equal to `en-GB`.
+        /// So use this method, and not `languages.contains(_:)`, to choose voices for a user's language.
         ///
         /// - Parameter language: The language to look for.
         /// - Returns: `true` when one of ``languages`` matches the language.

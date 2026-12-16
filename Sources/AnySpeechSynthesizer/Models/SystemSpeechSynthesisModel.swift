@@ -36,7 +36,8 @@ import AVFoundation
 /// The audio is mono, at the voice's own sample rate.
 /// On macOS 27, most voices give 22.05 kHz, and the Eloquence voices, such as Eddy, give 16 kHz.
 /// Set ``SynthesisOptions/sampleRate`` when you need one rate for every voice.
-/// An SSML text that names two voices with different rates gives audio at the rate of the first;
+/// For an SSML text that names two voices with different rates,
+/// the first voice sets the rate of the audio unless ``SynthesisOptions/sampleRate`` is set;
 /// the synthesizer resamples the rest.
 ///
 /// ## Options

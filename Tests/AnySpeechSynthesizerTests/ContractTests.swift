@@ -543,7 +543,8 @@ struct ValueTests {
         #expect(!voice("zh-TW").supports(language("zh-Hans")))
         #expect(voice("de-DE", "fr-FR").supports(language("fr")))
         #expect(!voice().supports(language("en")))
-        // Equal identifiers are the only values that `contains` finds.
+        // `contains` finds only a language whose components are all the same.
+        #expect(voice("en-GB").languages.contains(language("en_GB")))
         #expect(!voice("en-GB").languages.contains(language("en")))
     }
 }
