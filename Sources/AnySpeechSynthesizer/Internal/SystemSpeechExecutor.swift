@@ -31,7 +31,11 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     /// and not the executor, so the executor's release also releases the synthesizer.
     let queue = SystemSpeechQueue()
 
-    init(utterance: AVSpeechUtterance) {
+    /// Creates an executor.
+    ///
+    /// - Parameter utterance: The utterance to speak.
+    ///   With `nil`, the executor starts no synthesizer, and a test gives audio to the ``queue``.
+    init(utterance: AVSpeechUtterance?) {
         state = Mutex(State(utterance: utterance))
     }
 
@@ -55,6 +59,9 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
             } onCancel: {
                 queue.close(with: .cancelled)
             }
+            // The speech can end and the task can be cancelled before this call continues.
+            // The cancellation wins. The queue keeps its normal end for another reader.
+            try Task.checkCancellation()
             if samples == nil { stop() }
             return samples
         } catch {

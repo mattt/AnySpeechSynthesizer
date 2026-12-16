@@ -8,7 +8,7 @@ import AVFoundation
 ///
 /// ```swift
 /// let audio = try await synthesizer.synthesize("Hello.")
-/// let buffer = audio.makeBuffer()
+/// let buffer = try audio.makeBuffer()
 /// print(audio.duration, buffer.format.sampleRate)
 /// ```
 ///
@@ -35,18 +35,15 @@ public struct SynthesizedAudio: Sendable, Equatable {
     /// `AVAudioPCMBuffer` is not safe to share between tasks, so the value does not keep one.
     ///
     /// - Returns: A buffer in the standard format for the speech's sample rate and channel count.
-    public func makeBuffer() -> AVAudioPCMBuffer {
-        do {
-            let format = try PCM.floatFormat(
-                sampleRate: samples.sampleRate,
-                channelCount: samples.channelCount,
-                kind: .invalidResult
-            )
-            return try PCM.buffer(from: samples, format: format)
-        } catch {
-            // The synthesizer checked the rate and the channel count, so only an allocation can fail.
-            preconditionFailure("An audio buffer could not be made: \(error)")
-        }
+    /// - Throws: A ``SpeechSynthesisError`` when a buffer cannot hold the speech:
+    ///   the speech has more than 2,147,483,647 frames, or the system cannot allocate the buffer.
+    public func makeBuffer() throws -> AVAudioPCMBuffer {
+        let format = try PCM.floatFormat(
+            sampleRate: samples.sampleRate,
+            channelCount: samples.channelCount,
+            kind: .invalidResult
+        )
+        return try PCM.buffer(from: samples, format: format)
     }
 
     init(samples: AudioSamples, framePosition: AVAudioFramePosition) {

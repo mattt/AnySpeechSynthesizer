@@ -144,16 +144,18 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
     ///   ``SpeechSynthesisError/Kind/invalidText`` for SSML that the system cannot read,
     ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a rate or a pitch with SSML.
     public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
-        try request.validate(for: capabilities)
-        try Self.checkVoices(count: AVSpeechSynthesisVoice.speechVoices().count)
-        return SystemSpeechExecutor(utterance: try Self.utterance(for: request))
+        try makeExecutor(for: request, systemVoiceCount: AVSpeechSynthesisVoice.speechVoices().count)
     }
 
-    /// Refuses to speak when the system has no voice installed.
-    static func checkVoices(count: Int) throws {
-        guard count > 0 else {
+    /// Makes an executor on a system with a number of installed voices.
+    ///
+    /// With no voice, the system gives no audio and no error, so the model refuses to speak.
+    func makeExecutor(for request: SpeechSynthesisRequest, systemVoiceCount: Int) throws -> SystemSpeechExecutor {
+        try request.validate(for: capabilities)
+        guard systemVoiceCount > 0 else {
             throw SpeechSynthesisError.unavailableModel("The system has no voice installed.")
         }
+        return SystemSpeechExecutor(utterance: try Self.utterance(for: request))
     }
 
     /// Makes the utterance for a request, with its voice and its settings.

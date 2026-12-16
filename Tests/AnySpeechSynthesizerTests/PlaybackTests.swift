@@ -41,7 +41,7 @@ struct PlaybackTests {
         // Cancellation stops the output and releases the executor.
         task.cancel()
         await #expect(throws: CancellationError.self) {
-            try await task.value
+            try await TestAudio.result(of: task).get()
         }
         #expect(output.stopCount == 1)
         #expect(model.log.released == 1)
@@ -90,5 +90,80 @@ struct PlaybackTests {
         }
         #expect(output.sampleRate == nil)
         #expect(output.stopCount == 0)
+    }
+
+    @Test func theLastBufferIsHeardBeforePlaybackReturns() async throws {
+        // The output holds the only buffer after the model has ended.
+        let model = FakeModel(pieceCount: 1, pieceLength: 24_000)
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { model.log.released == 1 }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(output.scheduled == [24_000])
+        #expect(output.stopCount == 0)
+
+        output.playAll()
+        try await TestAudio.result(of: task).get()
+        #expect(output.stopCount == 1)
+    }
+
+    @Test func anInterruptionEndsAWaitForTheModel() async throws {
+        // The model returns one piece, and its second call does not return.
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000)
+        model.blocksAfter = 1
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { model.log.blocked == 1 }
+        #expect(output.scheduled == [1_000])
+
+        output.interrupt()
+        await TestAudio.expectError(.playbackInterrupted, from: task)
+        #expect(output.stopCount == 1)
+        #expect(model.log.released == 1)
+    }
+
+    @Test func anOutputThatStopsWithNoCallbackEndsTheLastWait() async throws {
+        // The model has ended, and the output holds the buffer. Then the output stops and reports nothing.
+        let model = FakeModel(pieceCount: 1, pieceLength: 1_000)
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { model.log.released == 1 && output.scheduled == [1_000] }
+
+        output.halt()
+        await TestAudio.expectError(.playbackInterrupted, from: task)
+        #expect(output.stopCount == 1)
+    }
+
+    @Test func anOutputThatStopsWithNoCallbackEndsAWaitForItsLead() async throws {
+        let model = FakeModel(pieceCount: 20, pieceLength: 24_000)
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { output.scheduled.count == 3 }
+
+        output.halt()
+        await TestAudio.expectError(.playbackInterrupted, from: task)
+        #expect(output.scheduled.count == 3)
+        #expect(output.stopCount == 1)
+        #expect(model.log.released == 1)
+    }
+
+    @Test func theCallersTaskIsNotCancelledByAnInterruption() async throws {
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000)
+        model.blocksAfter = 1
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task<Bool, any Error> {
+            do {
+                try await SpeechPlayer.play(stream, through: output)
+            } catch {}
+            return Task.isCancelled
+        }
+        try await TestAudio.wait { model.log.blocked == 1 }
+        output.interrupt()
+        #expect(try await TestAudio.result(of: task).get() == false)
     }
 }

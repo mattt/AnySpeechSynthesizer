@@ -81,6 +81,8 @@ public struct SpeechSynthesizer: Sendable {
     /// and creates an empty temporary file in the destination's directory.
     /// A directory that does not exist, or that cannot be written to, is an error at that point.
     /// The synthesizer writes the speech to the temporary file.
+    /// It checks for cancellation the last time after it closes that file, immediately before the move.
+    /// A cancellation after that check does not prevent the replacement of the destination.
     /// When all the audio is written, it moves the temporary file to the destination,
     /// which replaces an existing file there.
     /// If synthesis fails or is cancelled before that,
@@ -202,7 +204,7 @@ public struct SpeechSynthesizer: Sendable {
     ///
     /// ```swift
     /// for try await audio in synthesizer.streamSynthesis(of: chapter) {
-    ///     enqueue(audio.makeBuffer())
+    ///     enqueue(try audio.makeBuffer())
     /// }
     /// ```
     ///

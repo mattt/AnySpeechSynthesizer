@@ -499,7 +499,7 @@ struct ValueTests {
 
     @Test func synthesizedAudioDoesNotChangeWhenItsBufferDoes() throws {
         let audio = SynthesizedAudio(samples: AudioSamples([0.1, 0.2, 0.3], sampleRate: 24_000), framePosition: 5)
-        let buffer = audio.makeBuffer()
+        let buffer = try audio.makeBuffer()
         #expect(buffer.format.sampleRate == 24_000)
         #expect(buffer.format.channelCount == 1)
         #expect(buffer.format.commonFormat == .pcmFormatFloat32)
@@ -512,10 +512,19 @@ struct ValueTests {
         buffer.frameLength = 1
         #expect(audio.samples.channels == [[0.1, 0.2, 0.3]])
         #expect(audio.duration == 3.0 / 24_000.0)
-        #expect(TestAudio.channels(audio.makeBuffer()) == [[0.1, 0.2, 0.3]])
+        #expect(TestAudio.channels(try audio.makeBuffer()) == [[0.1, 0.2, 0.3]])
         #expect(
             audio == SynthesizedAudio(samples: AudioSamples([0.1, 0.2, 0.3], sampleRate: 24_000), framePosition: 5)
         )
+    }
+
+    @Test func audioThatABufferCannotHoldIsAnErrorAndNotACrash() {
+        for sampleRate in [0, -1, .nan, .infinity] {
+            let audio = SynthesizedAudio(samples: AudioSamples([0.1], sampleRate: sampleRate), framePosition: 0)
+            #expect(throws: SpeechSynthesisError.self) {
+                _ = try audio.makeBuffer()
+            }
+        }
     }
 
     @Test func aVoiceSupportsALanguageByItsParts() {

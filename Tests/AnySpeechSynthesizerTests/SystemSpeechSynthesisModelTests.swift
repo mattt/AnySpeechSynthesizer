@@ -300,7 +300,17 @@ struct SystemSpeechSynthesisModelTests {
         #expect(pieces.allSatisfy { $0.samples.sampleRate == sampleRate })
         var samples = try #require(pieces.first?.samples)
         for piece in pieces.dropFirst() { samples.append(piece.samples) }
-        expectSpeech(SynthesizedAudio(samples: samples, framePosition: 0))
+        let whole = SynthesizedAudio(samples: samples, framePosition: 0)
+        expectSpeech(whole)
+        // The speech has both parts: it is as long as the two voices' parts together, within 20 percent.
+        let firstPart = try await synthesizer.synthesize(
+            .ssml("<speak><voice name=\"\(first.id)\">One two three.</voice></speak>")
+        )
+        let secondPart = try await synthesizer.synthesize(
+            .ssml("<speak><voice name=\"\(second.id)\">Four five six.</voice></speak>")
+        )
+        let sum = firstPart.duration + secondPart.duration
+        #expect(abs(whole.duration - sum) < 0.2 * sum, "\(whole.duration) and \(sum)")
 
         // The system gave two rates, so the synthesizer resampled a part. Another system can give one.
         let executor = try await SystemSpeechSynthesisModel().makeExecutor(for: SpeechSynthesisRequest(text: text))
@@ -365,7 +375,8 @@ struct SystemSpeechSynthesisModelTests {
     /// Makes an executor of the system model for a text.
     func makeExecutor(for text: String) async throws -> SystemSpeechExecutor {
         let request = SpeechSynthesisRequest(text: SpeechText(text))
-        return try #require(try await SystemSpeechSynthesisModel().makeExecutor(for: request) as? SystemSpeechExecutor)
+        let voiceCount = AVSpeechSynthesisVoice.speechVoices().count
+        return try SystemSpeechSynthesisModel().makeExecutor(for: request, systemVoiceCount: voiceCount)
     }
 
     /// Requires that the system delivers no buffer during an interval.
@@ -405,7 +416,7 @@ struct SystemSpeechSynthesisModelTests {
         #expect(executor.isWriting)
         task.cancel()
         await #expect(throws: CancellationError.self) {
-            _ = try await task.value
+            _ = try await TestAudio.result(of: task).get()
         }
         #expect(!executor.isWriting)
         try await expectNoCallbacks(on: executor.queue)
@@ -423,80 +434,6 @@ struct SystemSpeechSynthesisModelTests {
         try await expectNoCallbacks(on: queue)
     }
 
-    @Test func aCancellationFromTheSystemIsACancellation() async throws {
-        // The delegate's `didCancel` is not the end of the speech.
-        let queue = SystemSpeechQueue()
-        queue.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
-        queue.speechSynthesizer(AVSpeechSynthesizer(), didCancel: AVSpeechUtterance(string: "Hello."))
-        await #expect(throws: CancellationError.self) {
-            _ = try await queue.next(maximumLength: 100)
-        }
-        // The normal end returns the audio, then `nil`.
-        let finished = SystemSpeechQueue()
-        finished.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
-        finished.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "Hello."))
-        #expect(try await finished.next(maximumLength: 100) == AudioSamples([0.1, 0.2], sampleRate: 22_050))
-        #expect(try await finished.next(maximumLength: 100) == nil)
-        // A cancellation after the end does not change the end.
-        finished.close(with: .cancelled)
-        #expect(try await finished.next(maximumLength: 100) == nil)
-    }
-
-    @Test func theQueueReturnsPiecesOfOneRateUpToTheLimit() async throws {
-        let queue = SystemSpeechQueue()
-        for value in [Float(0.1), 0.2, 0.3] {
-            queue.append(TestAudio.buffer([value, value], sampleRate: 22_050))
-        }
-        queue.append(TestAudio.buffer([0.4], sampleRate: 16_000))
-        // A buffer with no frames is not the end.
-        queue.append(TestAudio.buffer([], sampleRate: 16_000))
-        queue.append(TestAudio.buffer([0.5], sampleRate: 16_000))
-        queue.close(with: .finished)
-        #expect(queue.callbackCount == 6)
-
-        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.1, 0.1, 0.2, 0.2], sampleRate: 22_050))
-        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.3, 0.3], sampleRate: 22_050))
-        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.4, 0.5], sampleRate: 16_000))
-        #expect(try await queue.next(maximumLength: 4) == nil)
-
-        // Many buffers are read in order, also after the queue removes the read ones.
-        let long = SystemSpeechQueue()
-        for index in 0 ..< 5_000 { long.append(TestAudio.buffer([Float(index)], sampleRate: 22_050)) }
-        long.close(with: .finished)
-        var values: [Float] = []
-        while let piece = try await long.next(maximumLength: 3) { values += piece.channels[0] }
-        #expect(values == (0 ..< 5_000).map { Float($0) })
-    }
-
-    @Test func twoReadersBeforeTheFirstAudioBothReturn() async throws {
-        // The end with no audio: both readers get the end.
-        var queue = SystemSpeechQueue()
-        var readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
-        try await TestAudio.wait { queue.waiterCount == 2 }
-        queue.close(with: .finished)
-        for reader in readers { #expect(try await reader.value == nil) }
-
-        // One buffer, then the end: one reader gets the audio, and the other gets the end.
-        queue = SystemSpeechQueue()
-        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
-        try await TestAudio.wait { queue.waiterCount == 2 }
-        queue.append(TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
-        try await TestAudio.wait { queue.waiterCount == 1 }
-        queue.close(with: .finished)
-        var results: [AudioSamples?] = []
-        for reader in readers { results.append(try await reader.value) }
-        #expect(results.compactMap { $0 } == [AudioSamples([0.1, 0.2], sampleRate: 22_050)])
-
-        // A cancellation: both readers throw.
-        queue = SystemSpeechQueue()
-        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
-        try await TestAudio.wait { queue.waiterCount == 2 }
-        queue.close(with: .cancelled)
-        for reader in readers {
-            await #expect(throws: CancellationError.self) { _ = try await reader.value }
-        }
-    }
-
     @Test func twoReadersOfOneExecutorBothFinish() async throws {
         let executor = try await makeExecutor(for: Self.sentence)
         let readers = (0 ..< 2).map { _ in
@@ -507,7 +444,7 @@ struct SystemSpeechSynthesisModelTests {
             }
         }
         var frameCount = 0
-        for reader in readers { frameCount += try await reader.value }
+        for reader in readers { frameCount += try await TestAudio.result(of: reader, within: .seconds(60)).get() }
         // The readers share the audio of one utterance.
         #expect(frameCount > 8_000)
         #expect(!executor.isWriting)
@@ -533,15 +470,23 @@ struct SystemSpeechSynthesisModelRuleTests {
         #expect(try await Model().assetInstallationRequest() == nil)
     }
 
-    @Test func aSystemWithNoVoiceIsAnErrorAndNotSilence() {
-        #expect(throws: Never.self) { try Model.checkVoices(count: 1) }
+    @Test func aSystemWithNoVoiceIsAnErrorAndNotSilence() throws {
+        let request = SpeechSynthesisRequest(text: SpeechText("Hello."))
+        #expect(throws: Never.self) {
+            _ = try Model().makeExecutor(for: request, systemVoiceCount: 1)
+        }
         do {
-            try Model.checkVoices(count: 0)
+            _ = try Model().makeExecutor(for: request, systemVoiceCount: 0)
             Issue.record("No error was thrown.")
         } catch let error as SpeechSynthesisError {
             #expect(error.kind == .unavailableModel)
-        } catch {
-            Issue.record("The error is \(error).")
+        }
+        // The checks of the request come first.
+        do {
+            _ = try Model().makeExecutor(for: SpeechSynthesisRequest(text: SpeechText(" ")), systemVoiceCount: 0)
+            Issue.record("No error was thrown.")
+        } catch let error as SpeechSynthesisError {
+            #expect(error.kind == .invalidText)
         }
     }
 
@@ -593,5 +538,105 @@ struct SystemSpeechSynthesisModelRuleTests {
         #expect(abs(Model.utteranceRate(forSpeed: 1.85) - 0.65) < 0.001)
         let speeds = stride(from: 0.3, through: 5, by: 0.1).map { Model.utteranceRate(forSpeed: $0) }
         #expect(zip(speeds, speeds.dropFirst()).allSatisfy { $0 <= $1 })
+    }
+}
+
+/// Tests of the queue between the system's callbacks and an executor's readers.
+/// They give the queue its audio, so they need no voice and no synthesis.
+@Suite(.timeLimit(.minutes(1)))
+struct SystemSpeechQueueTests {
+    @Test func aCancellationFromTheSystemIsACancellation() async throws {
+        // The delegate's `didCancel` is not the end of the speech.
+        let queue = SystemSpeechQueue()
+        queue.append(try TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        queue.speechSynthesizer(AVSpeechSynthesizer(), didCancel: AVSpeechUtterance(string: "Hello."))
+        await #expect(throws: CancellationError.self) {
+            _ = try await queue.next(maximumLength: 100)
+        }
+        // The normal end returns the audio, then `nil`.
+        let finished = SystemSpeechQueue()
+        finished.append(try TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        finished.speechSynthesizer(AVSpeechSynthesizer(), didFinish: AVSpeechUtterance(string: "Hello."))
+        #expect(try await finished.next(maximumLength: 100) == AudioSamples([0.1, 0.2], sampleRate: 22_050))
+        #expect(try await finished.next(maximumLength: 100) == nil)
+        // A cancellation after the end does not change the end.
+        finished.close(with: .cancelled)
+        #expect(try await finished.next(maximumLength: 100) == nil)
+    }
+
+    @Test func theQueueReturnsPiecesOfOneRateUpToTheLimit() async throws {
+        let queue = SystemSpeechQueue()
+        for value in [Float(0.1), 0.2, 0.3] {
+            queue.append(try TestAudio.buffer([value, value], sampleRate: 22_050))
+        }
+        queue.append(try TestAudio.buffer([0.4], sampleRate: 16_000))
+        // A buffer with no frames is not the end.
+        queue.append(try TestAudio.buffer([], sampleRate: 16_000))
+        queue.append(try TestAudio.buffer([0.5], sampleRate: 16_000))
+        queue.close(with: .finished)
+        #expect(queue.callbackCount == 6)
+
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.1, 0.1, 0.2, 0.2], sampleRate: 22_050))
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.3, 0.3], sampleRate: 22_050))
+        #expect(try await queue.next(maximumLength: 4) == AudioSamples([0.4, 0.5], sampleRate: 16_000))
+        #expect(try await queue.next(maximumLength: 4) == nil)
+
+        // Many buffers are read in order, also after the queue removes the read ones.
+        let long = SystemSpeechQueue()
+        for index in 0 ..< 5_000 { long.append(try TestAudio.buffer([Float(index)], sampleRate: 22_050)) }
+        long.close(with: .finished)
+        var values: [Float] = []
+        while let piece = try await long.next(maximumLength: 3) { values += piece.channels[0] }
+        #expect(values == (0 ..< 5_000).map { Float($0) })
+    }
+
+    @Test func twoReadersBeforeTheFirstAudioBothReturn() async throws {
+        // The end with no audio: both readers get the end.
+        var queue = SystemSpeechQueue()
+        var readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.close(with: .finished)
+        for reader in readers { #expect(try await TestAudio.result(of: reader).get() == nil) }
+
+        // One buffer, then the end: one reader gets the audio, and the other gets the end.
+        queue = SystemSpeechQueue()
+        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.append(try TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+        try await TestAudio.wait { queue.waiterCount == 1 }
+        queue.close(with: .finished)
+        var results: [AudioSamples?] = []
+        for reader in readers { results.append(try await TestAudio.result(of: reader).get()) }
+        #expect(results.compactMap { $0 } == [AudioSamples([0.1, 0.2], sampleRate: 22_050)])
+
+        // A cancellation: both readers throw.
+        queue = SystemSpeechQueue()
+        readers = [queue, queue].map { queue in Task { try await queue.next(maximumLength: 100) } }
+        try await TestAudio.wait { queue.waiterCount == 2 }
+        queue.close(with: .cancelled)
+        for reader in readers {
+            await #expect(throws: CancellationError.self) { _ = try await TestAudio.result(of: reader).get() }
+        }
+    }
+
+    @Test func aCancellationAfterTheEndArrivesIsStillACancellation() async throws {
+        // The executor has no utterance, so the test gives the queue its audio.
+        let executor = SystemSpeechExecutor(utterance: nil)
+        // The reader's task runs only on this queue, so it cannot continue while the test uses the queue.
+        let serial = SerialTaskExecutor()
+        let task = Task(executorPreference: serial) { try await executor.next() }
+        try await TestAudio.wait { executor.queue.waiterCount == 1 }
+
+        // The speech ends, and the task is cancelled before the reader continues.
+        try serial.queue.sync {
+            executor.queue.append(try TestAudio.buffer([0.1, 0.2], sampleRate: 22_050))
+            executor.queue.close(with: .finished)
+            task.cancel()
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await TestAudio.result(of: task).get()
+        }
+        // The cancelled reader took the audio. Another reader gets the normal end, and not a cancellation.
+        #expect(try await executor.queue.next(maximumLength: 100) == nil)
     }
 }

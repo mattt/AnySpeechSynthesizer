@@ -104,10 +104,14 @@ struct StagedAudioFile {
     /// Closes the file and moves it to its destination, which replaces a file that is there.
     ///
     /// The file is closed first, so that its header is written.
+    /// The method checks for cancellation after the close, which can take time for a large file.
+    /// This is the last check: a cancellation after it does not prevent the move.
     ///
-    /// - Throws: A `POSIXError` when the move fails.
+    /// - Throws: `CancellationError` when the task is cancelled before the move,
+    ///   or a `POSIXError` when the move fails.
     func replaceDestination() throws {
         file?.close()
+        try Task.checkCancellation()
         guard rename(temporary.path, destination.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }

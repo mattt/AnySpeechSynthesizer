@@ -8,6 +8,7 @@ final class PlaybackRecord: Sendable {
     private struct State {
         var playedFrames = 0
         var interruption: String?
+        var interruptionHandler: (@Sendable () -> Void)?
     }
 
     private let state = Mutex(State())
@@ -34,9 +35,29 @@ final class PlaybackRecord: Sendable {
 
     /// Reports that the output stopped by itself. The first reason is the one that counts.
     func interrupted(_ reason: String) {
-        state.withLock { state in
-            if state.interruption == nil { state.interruption = reason }
+        let handler = state.withLock { state -> (@Sendable () -> Void)? in
+            guard state.interruption == nil else { return nil }
+            state.interruption = reason
+            return state.interruptionHandler
         }
+        handler?()
+        wake.yield()
+    }
+
+    /// Sets what runs at the first interruption. It runs at once after an interruption.
+    ///
+    /// The player waits for speech from a model without reading ``reports``,
+    /// so it uses this handler to end that wait.
+    func onInterruption(_ handler: @escaping @Sendable () -> Void) {
+        let isInterrupted = state.withLock { state in
+            state.interruptionHandler = handler
+            return state.interruption != nil
+        }
+        if isInterrupted { handler() }
+    }
+
+    /// Ends a wait on ``reports`` with no new report, so that the player looks at the output again.
+    func check() {
         wake.yield()
     }
 }
@@ -72,32 +93,73 @@ enum SpeechPlayer {
     /// so a model that makes audio on demand stays a little ahead of the playback and no further.
     static let lead = 2.0
 
+    /// The longest time between two looks at the output while frames wait in it.
+    ///
+    /// An output can stop with no report. The player finds that at its next look.
+    static let checkInterval = Duration.milliseconds(100)
+
     /// Plays every piece of a stream and returns when the last frame has played.
+    ///
+    /// The playback runs in its own task, so that an interruption of the output can end a wait for the model:
+    /// the interruption cancels that task and not the caller's.
     ///
     /// - Throws: `CancellationError` when the task is cancelled,
     ///   a ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/playbackInterrupted``
     ///   when the output stops by itself, or the error of the stream.
-    static func play(
+    static func play(_ stream: SynthesisStream, through output: sending some SpeechOutput) async throws {
+        let record = PlaybackRecord()
+        let playback = Task {
+            try await run(stream, through: output, record: record)
+        }
+        record.onInterruption { playback.cancel() }
+        let timer = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: checkInterval)
+                record.check()
+            }
+        }
+        defer { timer.cancel() }
+        do {
+            try await withTaskCancellationHandler {
+                try await playback.value
+            } onCancel: {
+                playback.cancel()
+            }
+        } catch {
+            // The caller's cancellation wins over an error that it caused.
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    private static func run(
         _ stream: SynthesisStream,
-        through output: consuming some SpeechOutput,
-        isolation actor: isolated (any Actor)? = #isolation
+        through output: some SpeechOutput,
+        record: PlaybackRecord
     ) async throws {
         var output = output
-        let record = PlaybackRecord()
         var reports = record.reports.makeAsyncIterator()
         var isStarted = false
         var scheduledFrames = 0
 
+        /// Throws when the output has stopped or the task is cancelled.
+        func requireOutput() throws {
+            if let reason = record.interruption {
+                throw SpeechSynthesisError.playbackInterrupted(reason)
+            }
+            try Task.checkCancellation()
+            if isStarted, !output.isRunning {
+                throw SpeechSynthesisError.playbackInterrupted("The audio output stopped while the speech played.")
+            }
+        }
+
         /// Waits until the output has played up to a number of frames behind what is scheduled.
         func wait(untilBehindBy allowance: Int) async throws {
             while true {
-                try Task.checkCancellation()
-                if let reason = record.interruption {
-                    throw SpeechSynthesisError.playbackInterrupted(reason)
-                }
+                try requireOutput()
                 guard scheduledFrames - record.playedFrames > allowance else { return }
                 // The reports end early only when the task is cancelled.
-                guard await reports.next(isolation: actor) != nil else {
+                guard await reports.next() != nil else {
                     throw CancellationError()
                 }
             }
@@ -105,29 +167,30 @@ enum SpeechPlayer {
 
         do {
             var iterator = stream.makeAsyncIterator()
-            while let audio = try await iterator.next(isolation: actor) {
-                let buffer = audio.makeBuffer()
+            while let audio = try await iterator.next() {
+                let buffer = try audio.makeBuffer()
                 if !isStarted {
                     try output.start(format: buffer.format, record: record)
                     isStarted = true
                 }
                 // Do not schedule audio on an output that has stopped.
-                try await wait(untilBehindBy: .max)
+                try requireOutput()
                 output.schedule(buffer)
                 scheduledFrames += audio.samples.frameCount
                 try await wait(untilBehindBy: Int(lead * audio.samples.sampleRate))
             }
             try await wait(untilBehindBy: 0)
-            if isStarted, !output.isRunning {
-                throw SpeechSynthesisError.playbackInterrupted(
-                    record.interruption ?? "The audio output stopped while the speech played."
-                )
-            }
+            // An engine that stops calls back for the buffers that it discards, as if they played.
+            try requireOutput()
         } catch {
             if isStarted { output.stop() }
+            // An interruption cancels this task to end a wait for the model.
+            if error is CancellationError, let reason = record.interruption {
+                throw SpeechSynthesisError.playbackInterrupted(reason)
+            }
             throw error
         }
-        if isStarted { output.stop() }
+        output.stop()
     }
 }
 

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySpeechSynthesizer
@@ -93,8 +94,7 @@ struct FileTests {
         let synthesizer = SpeechSynthesizer(model: model)
         let task = Task { try await synthesizer.synthesize("Hello.", to: url) }
 
-        var blocked = model.log.blocked.makeAsyncIterator()
-        await blocked.next()
+        try await TestAudio.wait { model.log.blocked == 1 }
         // The first piece is in the temporary file, and the destination is not opened.
         let names = try scratch.contents()
         #expect(names.count == 2)
@@ -114,26 +114,89 @@ struct FileTests {
         #expect(model.log.released == 1)
     }
 
-    @Test func aCancellationThatTheModelReportsAsTheEndWritesNoFile() async throws {
-        // A model can return from a cancelled call with no error. The result is still a cancellation.
-        struct Quiet: SpeechSynthesisModel {
-            final class Executor: SpeechSynthesisExecutor {
-                func next() async throws -> AudioSamples? {
-                    withUnsafeCurrentTask { $0?.cancel() }
-                    return AudioSamples([0.1, 0.2], sampleRate: 24_000)
-                }
+    /// A model whose executor cancels its task and returns with no error.
+    struct QuietModel: SpeechSynthesisModel {
+        /// The number of pieces that the executor returns before the call that cancels.
+        var pieceCount: Int
+        /// Whether the call that cancels returns the end, and not a piece.
+        var endsAtCancellation: Bool
+
+        final class Executor: SpeechSynthesisExecutor {
+            let model: QuietModel
+            let calls = Mutex(0)
+
+            init(model: QuietModel) {
+                self.model = model
             }
-            func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
-                Executor()
+
+            func next() async throws -> AudioSamples? {
+                let call = calls.withLock { calls in
+                    defer { calls += 1 }
+                    return calls
+                }
+                if call == model.pieceCount {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    if model.endsAtCancellation { return nil }
+                }
+                return AudioSamples([0.1, 0.2], sampleRate: 24_000)
             }
         }
+
+        func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            Executor(model: self)
+        }
+    }
+
+    @Test func audioFromACancelledCallIsNotReturned() async throws {
+        // A model can return audio from a cancelled call with no error. The first pull is still a cancellation.
+        let stream = SpeechSynthesizer(model: QuietModel(pieceCount: 0, endsAtCancellation: false))
+            .streamSynthesis(of: "Hello.")
+        let task = Task {
+            var iterator = stream.makeAsyncIterator()
+            return try await iterator.next()
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await TestAudio.result(of: task).get()
+        }
+    }
+
+    @Test func aCancellationThatTheModelReportsAsTheEndWritesNoFile() async throws {
+        // The model returns one piece, then returns the end from a call that was cancelled.
         let scratch = try Scratch()
         defer { scratch.remove() }
         let url = scratch.file("speech.wav")
         try Data("old".utf8).write(to: url)
-        let synthesizer = SpeechSynthesizer(model: Quiet())
+        let synthesizer = SpeechSynthesizer(model: QuietModel(pieceCount: 1, endsAtCancellation: true))
+        let task = Task { try await synthesizer.synthesize("Hello.", to: url) }
         await #expect(throws: CancellationError.self) {
-            try await Task { try await synthesizer.synthesize("Hello.", to: url) }.value
+            try await TestAudio.result(of: task).get()
+        }
+        #expect(try Data(contentsOf: url) == Data("old".utf8))
+        #expect(try scratch.contents() == ["speech.wav"])
+    }
+
+    @Test func aCancellationWhileTheFileClosesDoesNotReplaceTheDestination() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.wav")
+        try Data("old".utf8).write(to: url)
+        let buffer = try TestAudio.buffer(TestAudio.tone(frameCount: 1_000, sampleRate: 24_000), sampleRate: 24_000)
+        nonisolated(unsafe) let samples = buffer
+
+        // The task is cancelled after the last write and before the move.
+        let task = Task {
+            var staged = try StagedAudioFile(destination: url)
+            try staged.write(samples)
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                try staged.replaceDestination()
+            } catch {
+                staged.discard()
+                throw error
+            }
+        }
+        await #expect(throws: CancellationError.self) {
+            try await TestAudio.result(of: task).get()
         }
         #expect(try Data(contentsOf: url) == Data("old".utf8))
         #expect(try scratch.contents() == ["speech.wav"])

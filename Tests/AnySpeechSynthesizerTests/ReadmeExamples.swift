@@ -22,7 +22,7 @@ private func readmeStream(
     enqueue: (AVAudioPCMBuffer) -> Void
 ) async throws {
     for try await audio in synthesizer.streamSynthesis(of: chapter) {
-        enqueue(audio.makeBuffer())
+        enqueue(try audio.makeBuffer())
     }
 }
 

@@ -20,8 +20,42 @@ enum TestAudio {
     }
 
     /// A deinterleaved Float32 buffer with one channel.
-    static func buffer(_ samples: [Float], sampleRate: Double) -> AVAudioPCMBuffer {
-        SynthesizedAudio(samples: AudioSamples(samples, sampleRate: sampleRate), framePosition: 0).makeBuffer()
+    static func buffer(_ samples: [Float], sampleRate: Double) throws -> AVAudioPCMBuffer {
+        try SynthesizedAudio(samples: AudioSamples(samples, sampleRate: sampleRate), framePosition: 0).makeBuffer()
+    }
+
+    /// Waits for a task to end, and returns its result.
+    ///
+    /// A task that does not end in time is a failure of the test.
+    /// The function then cancels the task, so that the test ends too.
+    static func result<Success: Sendable>(
+        of task: Task<Success, any Error>,
+        within duration: Duration = .seconds(10),
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async -> Result<Success, any Error> {
+        let deadline = Task {
+            try await Task.sleep(for: duration)
+            Issue.record("The task did not end in \(duration).", sourceLocation: sourceLocation)
+            task.cancel()
+        }
+        defer { deadline.cancel() }
+        return await task.result
+    }
+
+    /// Requires that a task ends in time with a ``SpeechSynthesisError`` of one kind.
+    static func expectError<Success: Sendable>(
+        _ kind: SpeechSynthesisError.Kind,
+        from task: Task<Success, any Error>,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async {
+        switch await result(of: task, sourceLocation: sourceLocation) {
+        case .success:
+            Issue.record("No error was thrown; expected \(kind).", sourceLocation: sourceLocation)
+        case .failure(let error as SpeechSynthesisError):
+            #expect(error.kind == kind, "\(error.message)", sourceLocation: sourceLocation)
+        case .failure(let error):
+            Issue.record("Expected \(kind); the error is \(error).", sourceLocation: sourceLocation)
+        }
     }
 
     /// Waits until a condition is true, and records an issue when it is not true in time.
@@ -106,20 +140,16 @@ struct FakeModel: SpeechSynthesisModel {
             var requests: [SpeechSynthesisRequest] = []
             var nextCalls = 0
             var released = 0
+            var blocked = 0
         }
 
         let counts = Mutex(Counts())
-        /// One element each time an executor reaches the call at which it blocks.
-        let blocked: AsyncStream<Void>
-        let block: AsyncStream<Void>.Continuation
-
-        init() {
-            (blocked, block) = AsyncStream<Void>.makeStream()
-        }
 
         var requests: [SpeechSynthesisRequest] { counts.withLock { $0.requests } }
         var nextCalls: Int { counts.withLock { $0.nextCalls } }
         var released: Int { counts.withLock { $0.released } }
+        /// The number of calls that wait until their task is cancelled.
+        var blocked: Int { counts.withLock { $0.blocked } }
     }
 
     /// The pieces that each executor returns, in order.
@@ -184,7 +214,7 @@ struct FakeModel: SpeechSynthesisModel {
                 return index
             }
             if index == blocksAfter {
-                log.block.yield()
+                log.counts.withLock { $0.blocked += 1 }
                 try await Task.sleep(for: .seconds(3_600))
             }
             if index < pieces.count { return pieces[index] }
@@ -266,6 +296,38 @@ final class FakeOutput: SpeechOutput, Sendable {
             state.stopCount += 1
             state.isRunning = false
         }
+    }
+
+    /// Reports an interruption, as an engine does when the output device changes.
+    func interrupt() {
+        let record = state.withLock { state in
+            state.isRunning = false
+            return state.record
+        }
+        record?.interrupted("The test interrupted the output.")
+    }
+
+    /// Stops the output with no report and no callback.
+    func halt() {
+        state.withLock { $0.isRunning = false }
+    }
+
+    /// Reports every scheduled buffer as played.
+    func playAll() {
+        let (frameCount, record) = state.withLock { ($0.scheduled.reduce(0, +), $0.record) }
+        record?.played(frameCount: frameCount)
+    }
+}
+
+/// A task executor that runs its jobs one at a time on a queue.
+///
+/// A test that runs code on ``queue`` knows that no job of a task with this executor runs at the same time.
+final class SerialTaskExecutor: TaskExecutor {
+    let queue = DispatchQueue(label: "AnySpeechSynthesizerTests.SerialTaskExecutor")
+
+    func enqueue(_ job: consuming ExecutorJob) {
+        let job = UnownedJob(job)
+        queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
     }
 }
 
