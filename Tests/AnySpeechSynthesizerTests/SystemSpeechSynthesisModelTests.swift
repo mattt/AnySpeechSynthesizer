@@ -332,6 +332,110 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
+    /// The words that the markers of a speech name in its text, without punctuation.
+    func words(of audio: SynthesizedAudio, in text: String) throws -> [String] {
+        try #require(audio.wordMarkers).map { marker in
+            guard let range = marker.range(in: text) else { return "?" }
+            return text[range].trimmingCharacters(in: .punctuationCharacters)
+        }
+    }
+
+    @Test func aKnownTextHasAMarkerForEachWord() async throws {
+        let text = "One two three."
+        let audio = try await synthesizer.synthesize(text)
+        let markers = try #require(audio.wordMarkers)
+        #expect(try words(of: audio, in: text) == ["One", "two", "three"])
+        let positions = markers.map(\.framePosition)
+        #expect(positions.first.map { $0 >= 0 } == true)
+        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "\(positions)")
+        #expect(positions.last.map { $0 < audio.samples.frameCount } == true, "\(positions)")
+        // A word of this text takes more than a tenth of a second.
+        let seconds = positions.map { Double($0) / audio.samples.sampleRate }
+        #expect(zip(seconds, seconds.dropFirst()).allSatisfy { $1 - $0 > 0.1 }, "\(seconds)")
+        // Each word has sound: the 50 ms after its start are not silence.
+        let window = Int(0.05 * audio.samples.sampleRate)
+        for position in positions.dropFirst() {
+            let start = Int(position)
+            let end = min(start + window, audio.samples.frameCount)
+            #expect(TestAudio.level(Array(audio.samples.channels[0][start ..< end])) > 0.001)
+        }
+    }
+
+    @Test func markersKeepTheirTimesAtAnotherSampleRate() async throws {
+        let text = "One two three."
+        let native = try await synthesizer.synthesize(text)
+        let resampled = try await synthesizer.synthesize(text, options: SynthesisOptions(sampleRate: 48_000))
+        let nativeSeconds = try #require(native.wordMarkers).map {
+            Double($0.framePosition) / native.samples.sampleRate
+        }
+        let resampledSeconds = try #require(resampled.wordMarkers).map { Double($0.framePosition) / 48_000 }
+        #expect(nativeSeconds.count == 3)
+        #expect(resampledSeconds.count == 3)
+        for (one, other) in zip(nativeSeconds, resampledSeconds) {
+            #expect(abs(one - other) < 0.001, "\(nativeSeconds) and \(resampledSeconds)")
+        }
+        #expect(try #require(native.wordMarkers).map(\.textRange) == resampled.wordMarkers?.map(\.textRange))
+    }
+
+    @Test func aStreamHasEachMarkerOnceInItsPiece() async throws {
+        let text = String(repeating: "One two three four five six seven eight nine ten. ", count: 6)
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        #expect(pieces.count > 1)
+        #expect(pieces.allSatisfy { $0.wordMarkers != nil })
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.count == 60, "\(markers.count)")
+        let positions = markers.map(\.framePosition)
+        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 })
+        #expect(zip(markers, markers.dropFirst()).allSatisfy { $0.textRange.upperBound <= $1.textRange.lowerBound })
+        let end = try #require(pieces.last.map { $0.framePosition + AVAudioFramePosition($0.samples.frameCount) })
+        #expect(positions.last.map { $0 < end } == true)
+        // No marker is in a piece before the piece that has its frame.
+        for piece in pieces {
+            for marker in piece.wordMarkers ?? [] {
+                #expect(marker.framePosition < piece.framePosition + AVAudioFramePosition(piece.samples.frameCount))
+            }
+        }
+    }
+
+    @Test func markersOfSSMLWithTwoVoicesStayOnOneTimeline() async throws {
+        let voices = try await ordinaryVoices().filter { $0.supports(Locale.Language(identifier: "en")) }
+        guard
+            let first = voices.first(where: { $0.id.contains("eloquence") }),
+            let second = voices.first(where: { $0.id.contains(".compact.") })
+        else {
+            withKnownIssue("The machine does not have an Eloquence voice and a compact voice for English.") {
+                Issue.record("Two voices with different sample rates are not installed.")
+            }
+            return
+        }
+        let source =
+            "<speak><voice name=\"\(first.id)\">One two three.</voice>"
+            + "<voice name=\"\(second.id)\">Four five six.</voice></speak>"
+        let audio = try await synthesizer.synthesize(.ssml(source))
+        // The ranges are in the SSML source.
+        #expect(try words(of: audio, in: source) == ["One", "two", "three", "Four", "five", "six"])
+        let positions = try #require(audio.wordMarkers).map(\.framePosition)
+        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "\(positions)")
+        #expect(positions.last.map { $0 < audio.samples.frameCount } == true)
+
+        // The second voice's words are where they are when the second voice speaks alone, after the first part.
+        let firstPart = try await synthesizer.synthesize(
+            .ssml("<speak><voice name=\"\(first.id)\">One two three.</voice></speak>"),
+            options: SynthesisOptions(sampleRate: audio.samples.sampleRate)
+        )
+        let secondPart = try await synthesizer.synthesize(
+            .ssml("<speak><voice name=\"\(second.id)\">Four five six.</voice></speak>"),
+            options: SynthesisOptions(sampleRate: audio.samples.sampleRate)
+        )
+        let alone = try #require(secondPart.wordMarkers).map(\.framePosition)
+        #expect(alone.count == 3)
+        let tolerance = AVAudioFramePosition(0.2 * audio.samples.sampleRate)
+        for (together, single) in zip(positions.dropFirst(3), alone) {
+            let expected = AVAudioFramePosition(firstPart.samples.frameCount) + single
+            #expect(abs(together - expected) < tolerance, "\(positions), \(alone), \(firstPart.samples.frameCount)")
+        }
+    }
+
     @Test func aDirectCallChecksTheRequestAsTheSynthesizerDoes() async throws {
         let model = SystemSpeechSynthesisModel()
         func refuse(_ kind: SpeechSynthesisError.Kind, _ request: SpeechSynthesisRequest) async {
@@ -597,6 +701,50 @@ struct SystemSpeechQueueTests {
         var values: [Float] = []
         while let piece = try await long.next(maximumLength: 3) { values += piece.channels[0] }
         #expect(values == (0 ..< 5_000).map { Float($0) })
+    }
+
+    @Test func theQueueCountsAMarkersOffsetFromTheStartOfItsPart() async throws {
+        func marker(_ location: Int, _ length: Int, bytes: Int, _ mark: AVSpeechSynthesisMarker.Mark = .word)
+            -> AVSpeechSynthesisMarker
+        {
+            AVSpeechSynthesisMarker(
+                markerType: mark,
+                forTextRange: NSRange(location: location, length: length),
+                atByteSampleOffset: bytes
+            )
+        }
+        let queue = SystemSpeechQueue()
+        // A marker at the start needs no audio. A later marker waits for the rate of its part.
+        queue.append([marker(0, 3, bytes: 0), marker(4, 3, bytes: 400)])
+        #expect(queue.takeMarkers() == [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0)])
+        queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 1_000), sampleRate: 10_000))
+        #expect(queue.takeMarkers() == [SpeechSynthesisWordMarker(textRange: 4 ..< 7, time: 0.01)])
+        // A marker for a sentence is not a word. A second marker with the same range is not a second word.
+        queue.append([marker(0, 7, bytes: 0, .sentence), marker(8, 5, bytes: 2_000), marker(8, 5, bytes: 2_400)])
+        #expect(queue.takeMarkers() == [SpeechSynthesisWordMarker(textRange: 8 ..< 13, time: 0.05)])
+        // A buffer with no frames ends the part. The next part's offsets start from 0, at its own rate.
+        queue.append(try TestAudio.buffer([], sampleRate: 10_000))
+        queue.append([marker(14, 4, bytes: 800)])
+        #expect(queue.takeMarkers().isEmpty)
+        queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 2_000), sampleRate: 20_000))
+        queue.append([marker(19, 3, bytes: 4_000)])
+        #expect(
+            queue.takeMarkers() == [
+                SpeechSynthesisWordMarker(textRange: 14 ..< 18, time: 0.1 + 0.01),
+                SpeechSynthesisWordMarker(textRange: 19 ..< 22, time: 0.1 + 0.05),
+            ]
+        )
+        // A change of rate without an empty buffer also starts a part.
+        queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 1_000), sampleRate: 10_000))
+        queue.append([marker(23, 2, bytes: 40)])
+        #expect(queue.takeMarkers() == [SpeechSynthesisWordMarker(textRange: 23 ..< 25, time: 0.2 + 0.001)])
+        // A marker whose part has no audio is at the end of the audio before it.
+        queue.append(try TestAudio.buffer([], sampleRate: 10_000))
+        queue.append([marker(26, 2, bytes: 40)])
+        queue.close(with: .finished)
+        let last = queue.takeMarkers()
+        #expect(last.map(\.textRange) == [26 ..< 28])
+        #expect(last.first.map { abs($0.time - 0.3) < 1e-9 } == true)
     }
 
     @Test func twoReadersBeforeTheFirstAudioBothReturn() async throws {

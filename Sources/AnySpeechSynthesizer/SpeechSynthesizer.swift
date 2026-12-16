@@ -167,7 +167,9 @@ public struct SpeechSynthesizer: Sendable {
         options: SynthesisOptions = SynthesisOptions()
     ) async throws -> SynthesizedAudio {
         var samples: AudioSamples?
+        var wordMarkers: [SynthesizedAudio.WordMarker]?
         for try await audio in stream(text, voice: voice, options: options, delivery: .whole) {
+            if let new = audio.wordMarkers { wordMarkers = (wordMarkers ?? []) + new }
             if samples == nil {
                 samples = audio.samples
             } else {
@@ -178,7 +180,7 @@ public struct SpeechSynthesizer: Sendable {
         guard let samples else {
             throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
         }
-        return SynthesizedAudio(samples: samples, framePosition: 0)
+        return SynthesizedAudio(samples: samples, framePosition: 0, wordMarkers: wordMarkers)
     }
 
     /// Speaks a plain text and returns all of the speech in one value.

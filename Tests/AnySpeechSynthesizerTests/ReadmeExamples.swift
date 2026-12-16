@@ -26,6 +26,16 @@ private func readmeStream(
     }
 }
 
+private func readmeWordMarkers(synthesizer: SpeechSynthesizer) async throws {
+    let text = "One two three."
+    let audio = try await synthesizer.synthesize(text)
+    for marker in audio.wordMarkers ?? [] {
+        guard let range = marker.range(in: text) else { continue }
+        let seconds = Double(marker.framePosition) / audio.samples.sampleRate
+        print(text[range], seconds)
+    }
+}
+
 private func readmeEnqueue(_ buffer: AVAudioPCMBuffer, on player: AVAudioPlayerNode) {
     player.scheduleBuffer(buffer, completionHandler: nil)
 }

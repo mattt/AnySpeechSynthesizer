@@ -13,6 +13,9 @@ import AVFoundation
 /// With a model that makes audio on demand, a slow consumer does not make audio pile up.
 /// The system model cannot wait: it holds the audio that you have not read yet.
 ///
+/// When a model gives word markers, the stream returns a piece after the model has returned the next piece,
+/// so that a marker that the model reports just after the audio of its word is in the correct piece.
+///
 /// To stop early, stop iterating or cancel the task.
 /// A cancelled stream throws `CancellationError`.
 /// All the pieces of one stream have one sample rate and channel count.

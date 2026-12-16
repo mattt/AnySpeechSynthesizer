@@ -219,4 +219,23 @@ public protocol SpeechSynthesisExecutor: Sendable {
     /// - Throws: An error when the engine fails, or `CancellationError` when the task is cancelled.
     ///   After an error or `nil`, the synthesizer makes no more calls to the executor.
     func next() async throws -> AudioSamples?
+
+    /// Returns the word markers that the engine has reported since the last call, and removes them.
+    ///
+    /// The synthesizer calls this method after each call to ``next()`` returns, also after the last.
+    /// An executor whose engine reports when it speaks each word returns the new markers,
+    /// or an empty array when there are none.
+    /// A marker can be for audio that ``next()`` has not returned yet.
+    /// Report a marker no later than the call after the one that returns the audio of the word,
+    /// and report every marker before ``next()`` returns `nil`.
+    ///
+    /// The default implementation returns `nil`, for an engine that gives no markers.
+    ///
+    /// - Returns: The new markers, or `nil` when the engine gives none for this text.
+    func takeWordMarkers() -> [SpeechSynthesisWordMarker]?
+}
+
+extension SpeechSynthesisExecutor {
+    /// Returns `nil`, for an engine that gives no word markers.
+    public func takeWordMarkers() -> [SpeechSynthesisWordMarker]? { nil }
 }

@@ -24,6 +24,16 @@ public struct SynthesizedAudio: Sendable, Equatable {
     /// and each later piece starts where the piece before it ends.
     public let framePosition: AVAudioFramePosition
 
+    /// The words whose starts are in this piece, or `nil` when the model gives no word markers.
+    ///
+    /// A model that gives markers gives an array for every piece,
+    /// which is empty for a piece in which no word starts.
+    /// The markers are in the order in which the model reported them.
+    /// Each marker is in the piece that has its frame.
+    /// A marker that the model reports late is in a later piece,
+    /// so read ``WordMarker/framePosition`` and not the piece's position.
+    public let wordMarkers: [WordMarker]?
+
     /// The length of the piece, in seconds.
     public var duration: TimeInterval {
         Double(samples.frameCount) / samples.sampleRate
@@ -46,8 +56,9 @@ public struct SynthesizedAudio: Sendable, Equatable {
         return try PCM.buffer(from: samples, format: format)
     }
 
-    init(samples: AudioSamples, framePosition: AVAudioFramePosition) {
+    init(samples: AudioSamples, framePosition: AVAudioFramePosition, wordMarkers: [WordMarker]? = nil) {
         self.samples = samples
         self.framePosition = framePosition
+        self.wordMarkers = wordMarkers
     }
 }

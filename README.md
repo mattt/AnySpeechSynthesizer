@@ -86,6 +86,31 @@ Sample rate and channel count stay constant.
 Iteration starts synthesis and requests audio on demand.
 To stop, exit the loop or cancel the task.
 
+### Time words
+
+When a model reports word timing, each `SynthesizedAudio` has `wordMarkers`.
+A marker gives a word's range in the text and the frame where the word starts.
+
+```swift
+let text = "One two three."
+let audio = try await synthesizer.synthesize(text)
+for marker in audio.wordMarkers ?? [] {
+    guard let range = marker.range(in: text) else { continue }
+    let seconds = Double(marker.framePosition) / audio.samples.sampleRate
+    print(text[range], seconds)
+}
+```
+
+`wordMarkers` is `nil` if the model reports no timing,
+and empty if no word starts in that piece of a stream.
+`framePosition` counts frames of the output from the start of the utterance,
+so markers stay correct at any `sampleRate`.
+`textRange` counts UTF-16 code units, and `range(in:)` converts it for a `String`.
+For SSML, ranges refer to the SSML source.
+Models differ on whether a word includes adjacent punctuation.
+To attach late markers, a stream with markers holds each piece
+until the model returns the next.
+
 ### Play speech
 
 `speak` streams to the default audio output and returns when playback finishes.
@@ -250,6 +275,7 @@ Measurements cover macOS 27 only (27.0.1 on an Apple M4 Max).
 | Markup | Plain text and SSML |
 | Rate | From 0.56 to 4 times the normal speed for voices such as Samantha; approximate for other voices |
 | Pitch | From 0.5 to 2 times the normal pitch |
+| Word timing | A marker for each word |
 
 **Voices.** Installed voices vary by device.
 Only users can install higher-quality voices in Accessibility settings.
@@ -286,7 +312,11 @@ When a text names voices with different sample rates,
 the first voice sets the rate unless you set `sampleRate`.
 The package resamples the rest.
 
-**Main thread.** The system delivers audio on the main thread.
+**Word timing.** The system reports a marker for each word.
+Some voices include a following period in the word's range, and others don't.
+In SSML with several voices, markers stay on the timeline of the whole utterance.
+
+**Main thread.** The system delivers audio and markers on the main thread.
 Synthesis can't finish while that thread is blocked.
 
 **Memory.** The system generates speech much faster than real time
@@ -306,6 +336,9 @@ and handles files, streams, and playback.
 It calls `next()` on demand, so you can generate just the audio requested.
 When synthesis stops, it releases the executor.
 Free resources in the executor's deinitializer.
+If your engine reports word timing, also implement `takeWordMarkers()`.
+Give each word's time in seconds from the start of your audio;
+the synthesizer converts times to output frames.
 
 This model generates a one-second tone for any text.
 
@@ -364,7 +397,6 @@ Provide any credits in `attribution`.
 
 - Synthesis requires the full text.
   You can't stream input from a language model.
-- Word timing is unavailable.
 - The package compiles for iOS but hasn't run there.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

@@ -1,0 +1,153 @@
+import AVFoundation
+import Foundation
+import Testing
+
+@testable import AnySpeechSynthesizer
+
+/// Tests of what the synthesizer does with the word markers of any model.
+@Suite(.timeLimit(.minutes(1)))
+struct WordMarkerTests {
+    typealias Marker = SynthesizedAudio.WordMarker
+
+    /// A model with three pieces of 1,000 frames at 24 kHz, and a marker for each of three words.
+    func model(times: [Double] = [0, 0.05, 0.1]) -> FakeModel {
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000, sampleRate: 24_000)
+        let ranges = [0 ..< 3, 4 ..< 7, 8 ..< 13]
+        let markers = zip(ranges, times).map { SpeechSynthesisWordMarker(textRange: $0, time: $1) }
+        // The model reports the second word before the audio of the word.
+        model.markers = [[markers[0], markers[1]], [], [markers[2]]]
+        return model
+    }
+
+    @Test func aModelWithoutMarkersGivesNone() async throws {
+        let synthesizer = SpeechSynthesizer(model: FakeModel())
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "One two three."))
+        #expect(pieces.count == 3)
+        #expect(pieces.allSatisfy { $0.wordMarkers == nil })
+        #expect(try await synthesizer.synthesize("One two three.").wordMarkers == nil)
+    }
+
+    @Test func aModelWithMarkersGivesAnArrayForEveryPiece() async throws {
+        var model = FakeModel()
+        model.markers = []
+        let synthesizer = SpeechSynthesizer(model: model)
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "One two three."))
+        #expect(pieces.map(\.wordMarkers) == [[], [], []])
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
+        #expect(try await synthesizer.synthesize("One two three.").wordMarkers == [])
+    }
+
+    @Test func aMarkerIsInThePieceThatHasItsFrame() async throws {
+        let model = model()
+        let pieces = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: "One two three."))
+        #expect(pieces.map(\.framePosition) == [0, 1_000, 2_000])
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
+        #expect(
+            pieces.map(\.wordMarkers) == [
+                [Marker(textRange: 0 ..< 3, framePosition: 0)],
+                [Marker(textRange: 4 ..< 7, framePosition: 1_200)],
+                [Marker(textRange: 8 ..< 13, framePosition: 2_400)],
+            ]
+        )
+    }
+
+    @Test func oneValueHasAllTheMarkers() async throws {
+        let text = "One two three."
+        let audio = try await SpeechSynthesizer(model: model()).synthesize(text)
+        let markers = try #require(audio.wordMarkers)
+        #expect(markers.map(\.framePosition) == [0, 1_200, 2_400])
+        #expect(markers.map { $0.range(in: text).map { String(text[$0]) } } == ["One", "two", "three"])
+    }
+
+    @Test(arguments: [48_000.0, 16_000.0, 44_100.0])
+    func markersKeepTheirTimesAfterResampling(sampleRate: Double) async throws {
+        let options = SynthesisOptions(sampleRate: sampleRate)
+        let synthesizer = SpeechSynthesizer(model: model())
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "One two three.", options: options))
+        let expected = [0, 0.05, 0.1].map { AVAudioFramePosition(($0 * sampleRate).rounded()) }
+        #expect(pieces.flatMap { $0.wordMarkers ?? [] }.map(\.framePosition) == expected)
+        // The positions of the markers and of the pieces count the same frames.
+        let end = try #require(pieces.last.map { $0.framePosition + AVAudioFramePosition($0.samples.frameCount) })
+        #expect(end == AVAudioFramePosition((0.125 * sampleRate).rounded()))
+        for piece in pieces {
+            for marker in piece.wordMarkers ?? [] {
+                #expect(marker.framePosition < piece.framePosition + AVAudioFramePosition(piece.samples.frameCount))
+            }
+        }
+    }
+
+    @Test(arguments: [nil, 48_000.0])
+    func markersKeepTheirTimesWhenTheModelChangesItsRate(sampleRate: Double?) async throws {
+        // 0.05 s at 24 kHz, 0.1 s at 12 kHz, and 0.05 s at 24 kHz.
+        var model = FakeModel()
+        model.pieces = [
+            AudioSamples(TestAudio.tone(frameCount: 1_200, sampleRate: 24_000), sampleRate: 24_000),
+            AudioSamples(TestAudio.tone(frameCount: 1_200, sampleRate: 12_000), sampleRate: 12_000),
+            AudioSamples(TestAudio.tone(frameCount: 1_200, sampleRate: 24_000), sampleRate: 24_000),
+        ]
+        model.markers = [
+            [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0.01)],
+            [
+                SpeechSynthesisWordMarker(textRange: 4 ..< 7, time: 0.05),
+                SpeechSynthesisWordMarker(textRange: 8 ..< 9, time: 0.12),
+            ],
+            [SpeechSynthesisWordMarker(textRange: 10 ..< 13, time: 0.16)],
+        ]
+        let options = SynthesisOptions(sampleRate: sampleRate)
+        let audio = try await SpeechSynthesizer(model: model).synthesize("One two a six.", options: options)
+        let rate = sampleRate ?? 24_000
+        #expect(audio.samples.sampleRate == rate)
+        #expect(audio.samples.frameCount == Int(0.2 * rate))
+        let expected = [0.01, 0.05, 0.12, 0.16].map { AVAudioFramePosition(($0 * rate).rounded()) }
+        #expect(audio.wordMarkers?.map(\.framePosition) == expected)
+    }
+
+    @Test func aMarkerThatTheModelReportsLateIsNotLost() async throws {
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000, sampleRate: 24_000)
+        // The model reports the first word after the second piece, and the last word with the end.
+        model.markers = [
+            [],
+            [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0)],
+            [],
+            [SpeechSynthesisWordMarker(textRange: 4 ..< 7, time: 0.1)],
+        ]
+        let pieces = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: "One two."))
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
+        #expect(
+            pieces.map(\.wordMarkers) == [
+                [Marker(textRange: 0 ..< 3, framePosition: 0)],
+                [],
+                [Marker(textRange: 4 ..< 7, framePosition: 2_400)],
+            ]
+        )
+    }
+
+    @Test func aMarkerAfterTheEndOfTheAudioIsInTheLastPiece() async throws {
+        var model = FakeModel(pieceCount: 2, pieceLength: 1_000, sampleRate: 24_000)
+        model.markers = [
+            [
+                SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 5),
+                SpeechSynthesisWordMarker(textRange: 4 ..< 5, time: -1),
+            ]
+        ]
+        let pieces = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: "One a."))
+        #expect(
+            pieces.map(\.wordMarkers) == [
+                [Marker(textRange: 4 ..< 5, framePosition: 0)],
+                [Marker(textRange: 0 ..< 3, framePosition: 120_000)],
+            ]
+        )
+    }
+
+    @Test func aMarkersRangeIsInUTF16CodeUnits() {
+        let text = "Caf\u{E9} \u{1F600} one"
+        // The emoji is two code units, so "one" starts at offset 8.
+        let marker = Marker(textRange: 8 ..< 11, framePosition: 0)
+        #expect(marker.range(in: text).map { String(text[$0]) } == "one")
+        #expect(Marker(textRange: 5 ..< 7, framePosition: 0).range(in: text).map { String(text[$0]) } == "\u{1F600}")
+        // A range that ends inside the emoji, or after the text, has no range in the string.
+        #expect(Marker(textRange: 5 ..< 6, framePosition: 0).range(in: text) == nil)
+        #expect(Marker(textRange: 8 ..< 12, framePosition: 0).range(in: text) == nil)
+        #expect(Marker(textRange: 20 ..< 21, framePosition: 0).range(in: text) == nil)
+    }
+}

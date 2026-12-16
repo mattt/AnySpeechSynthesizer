@@ -14,6 +14,16 @@ import Synchronization
 ///   gave no callback afterward.
 /// - The system delivers the audio much faster than real time and does not wait for a reader.
 /// - An SSML text with two voices gives buffers at each voice's sample rate.
+///
+/// These facts about the marker callback of `write(_:toBufferCallback:toMarkerCallback:)`
+/// are measurements on the same system:
+///
+/// - The callback runs on the main thread, as the buffer callback does.
+/// - A marker's `textRange` is in UTF-16 code units of the utterance's string. For SSML, that is the SSML source.
+/// - A marker's `byteSampleOffset` counts bytes of audio from the start of the current part,
+///   and a new part starts after each buffer with no frames.
+/// - A marker can arrive before the buffer that has its audio, or just after it.
+/// - Most markers are for words. The system also sends some markers for sentences, with the same callback.
 final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     /// The most frames in one piece, so that a reader gets the start of a long text early.
     static let maximumPieceLength = 16_384
@@ -80,9 +90,15 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
             synthesizer.delegate = queue
             synthesizer.write(utterance) { buffer in
                 queue.append(buffer)
+            } toMarkerCallback: { markers in
+                queue.append(markers)
             }
             state.synthesizer = synthesizer
         }
+    }
+
+    func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
+        queue.takeMarkers()
     }
 
     /// Releases the synthesizer, which stops the system's callbacks.
@@ -118,6 +134,57 @@ final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
         var end: End?
         var waiters: [CheckedContinuation<Void, Never>] = []
         var callbackCount = 0
+
+        /// The duration of the audio that the system has delivered, in seconds.
+        var duration = 0.0
+        /// The duration of the audio before the current part, in seconds.
+        var partStart = 0.0
+        /// The format of the current part's audio, when a buffer of the part has arrived.
+        var partFormat: (sampleRate: Double, bytesPerFrame: Int)?
+        /// The markers of the current part that arrived before its audio, with their offsets in bytes.
+        var early: [(textRange: Range<Int>, byteOffset: Int)] = []
+        /// The markers that are not taken yet.
+        var markers: [SpeechSynthesisWordMarker] = []
+        /// The text range of the newest marker.
+        var newestRange: Range<Int>?
+
+        /// Gives a time to each marker that arrived before the audio of its part.
+        mutating func resolveEarlyMarkers() {
+            for marker in early {
+                markers.append(
+                    SpeechSynthesisWordMarker(textRange: marker.textRange, time: time(of: marker.byteOffset))
+                )
+            }
+            early = []
+        }
+
+        /// The time of an offset in the current part. A part with no audio has all its markers at its start.
+        func time(of byteOffset: Int) -> Double {
+            guard let partFormat else { return partStart }
+            return partStart + Double(byteOffset / partFormat.bytesPerFrame) / partFormat.sampleRate
+        }
+
+        /// Counts a buffer of the system's audio, and starts a new part when the system does.
+        mutating func count(frameCount: Int, format: AVAudioFormat) {
+            guard frameCount > 0 else {
+                // A buffer with no frames ends a part. The offsets of the markers start again from 0.
+                resolveEarlyMarkers()
+                partStart = duration
+                partFormat = nil
+                return
+            }
+            if let partFormat, partFormat.sampleRate != format.sampleRate {
+                // A new sample rate is a new voice, whose markers count from its first frame.
+                partStart = duration
+                self.partFormat = nil
+            }
+            if partFormat == nil {
+                let bytesPerFrame = max(Int(format.streamDescription.pointee.mBytesPerFrame), 1)
+                partFormat = (format.sampleRate, bytesPerFrame)
+                resolveEarlyMarkers()
+            }
+            duration += Double(frameCount) / format.sampleRate
+        }
 
         /// Removes the pieces that are read, when they are most of the array.
         mutating func compact() {
@@ -163,17 +230,51 @@ final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
         }
         let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
             state.callbackCount += 1
-            guard state.end == nil, !mono.isEmpty else { return [] }
+            guard state.end == nil else { return [] }
+            state.count(frameCount: mono.count, format: buffer.format)
+            guard !mono.isEmpty else { return [] }
             state.pending.append(AudioSamples(mono, sampleRate: samples.sampleRate))
             return state.takeWaiters()
         }
         for waiter in waiters { waiter.resume() }
     }
 
+    /// Adds markers from the system. Runs on the system's callback thread.
+    ///
+    /// The queue keeps the markers for words.
+    /// The system can send two markers with one range, as it does for an emoji; the queue keeps the first.
+    func append(_ markers: [AVSpeechSynthesisMarker]) {
+        state.withLock { state in
+            guard state.end == nil else { return }
+            for marker in markers where marker.mark == .word && marker.textRange.location != NSNotFound {
+                let range = marker.textRange.location ..< marker.textRange.location + marker.textRange.length
+                guard range != state.newestRange else { continue }
+                state.newestRange = range
+                let byteOffset = max(Int(marker.byteSampleOffset), 0)
+                if state.partFormat == nil, byteOffset > 0 {
+                    state.early.append((range, byteOffset))
+                } else {
+                    state.markers.append(SpeechSynthesisWordMarker(textRange: range, time: state.time(of: byteOffset)))
+                }
+            }
+        }
+    }
+
+    /// Returns the markers that have a time and are not taken yet, and removes them.
+    func takeMarkers() -> [SpeechSynthesisWordMarker] {
+        state.withLock { state in
+            defer { state.markers = [] }
+            return state.markers
+        }
+    }
+
     /// Ends the audio. The first end is the one that counts.
     func close(with end: End) {
         let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
-            if state.end == nil { state.end = end }
+            if state.end == nil {
+                state.end = end
+                state.resolveEarlyMarkers()
+            }
             return state.takeWaiters()
         }
         for waiter in waiters { waiter.resume() }

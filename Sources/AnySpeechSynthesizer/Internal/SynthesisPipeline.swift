@@ -21,6 +21,19 @@ struct SynthesisPipeline {
     /// The conversion of the executor's pieces to the output's rate.
     private var timeline: TimelineResampler?
     private var position: AVAudioFramePosition = 0
+    /// The duration of the audio that the executors have returned, in seconds.
+    private var inputDuration = 0.0
+    /// The duration of the audio before the current executor's, in seconds.
+    private var executorStart = 0.0
+    /// The offset of the current executor's text in the whole text, in UTF-16 code units.
+    private var textOffset = 0
+    /// Whether an executor has given word markers.
+    private var givesMarkers = false
+    /// The markers that are not in a returned piece yet, with their times in the whole speech.
+    private var markers: [SpeechSynthesisWordMarker] = []
+    /// The newest piece, which waits for the markers that an engine reports after the audio.
+    /// A run without markers holds no piece.
+    private var held: SynthesizedAudio?
 
     init(model: any SpeechSynthesisModel, request: SpeechSynthesisRequest) {
         self.model = model
@@ -40,9 +53,14 @@ struct SynthesisPipeline {
             while true {
                 try Task.checkCancellation()
                 if let samples = try timeline?.pull() {
-                    return emit(samples)
+                    if let audio = emit(samples) { return audio }
+                    continue
                 }
                 if inputIsEnded {
+                    if let last = held {
+                        held = nil
+                        return release(last, isLast: true)
+                    }
                     finish()
                     guard position > 0 else {
                         throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
@@ -53,6 +71,18 @@ struct SynthesisPipeline {
                 let samples = try await executor.next()
                 // An executor can return from a long call after the task was cancelled.
                 try Task.checkCancellation()
+                if let new = executor.takeWordMarkers() {
+                    givesMarkers = true
+                    for marker in new {
+                        let range = marker.textRange
+                        markers.append(
+                            SpeechSynthesisWordMarker(
+                                textRange: range.lowerBound + textOffset ..< range.upperBound + textOffset,
+                                time: executorStart + max(marker.time, 0)
+                            )
+                        )
+                    }
+                }
                 guard var samples else {
                     inputIsEnded = true
                     // Release the executor now, so that the engine frees its resources.
@@ -65,6 +95,7 @@ struct SynthesisPipeline {
                 if let volume = request.options.volume, volume != 1 {
                     samples.scale(by: Float(volume))
                 }
+                inputDuration += Double(samples.frameCount) / samples.sampleRate
                 try timeline?.feed(samples)
             }
         } catch {
@@ -81,11 +112,36 @@ struct SynthesisPipeline {
         timeline = nil
     }
 
-    /// Wraps samples in the output's format at the stream's position.
-    private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio {
+    /// Wraps samples in the output's format at the stream's position, and returns the piece that is ready.
+    ///
+    /// A run with markers returns the piece before this one,
+    /// because the engine can report a marker just after the audio of its word.
+    private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio? {
         let audio = SynthesizedAudio(samples: samples, framePosition: position)
         position += AVAudioFramePosition(samples.frameCount)
-        return audio
+        guard givesMarkers else { return audio }
+        defer { held = audio }
+        return held.map { release($0, isLast: false) }
+    }
+
+    /// Adds the markers of a piece to it: those before the end of the piece, or all of them for the last piece.
+    ///
+    /// A marker's time is in seconds of the engine's audio, so the frame is correct at any output rate.
+    private mutating func release(_ audio: SynthesizedAudio, isLast: Bool) -> SynthesizedAudio {
+        let end = audio.framePosition + AVAudioFramePosition(audio.samples.frameCount)
+        let rate = audio.samples.sampleRate
+        var taken: [SynthesizedAudio.WordMarker] = []
+        var kept: [SpeechSynthesisWordMarker] = []
+        for marker in markers {
+            let frame = AVAudioFramePosition((marker.time * rate).rounded())
+            if isLast || frame < end {
+                taken.append(SynthesizedAudio.WordMarker(textRange: marker.textRange, framePosition: frame))
+            } else {
+                kept.append(marker)
+            }
+        }
+        markers = kept
+        return SynthesizedAudio(samples: audio.samples, framePosition: audio.framePosition, wordMarkers: taken)
     }
 
     /// Checks a piece from the executor, and sets the output's format from the first piece.

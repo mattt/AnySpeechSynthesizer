@@ -161,6 +161,9 @@ struct FakeModel: SpeechSynthesisModel {
     var delay: Duration?
     /// The number of pieces after which an executor's call does not return until its task is cancelled.
     var blocksAfter: Int?
+    /// The word markers that an executor reports after each of its calls, or `nil` for a model that gives none.
+    /// The element after the last piece's is for the call that returns the end.
+    var markers: [[SpeechSynthesisWordMarker]]?
     let log = Log()
 
     /// A model whose executor returns a number of pieces of a tone.
@@ -183,7 +186,9 @@ struct FakeModel: SpeechSynthesisModel {
         if let voice = request.voice, !["one", "two"].contains(voice.id) {
             throw SpeechSynthesisError.voiceNotFound("The model has no voice with the identifier \(voice.id).")
         }
-        return Executor(pieces: pieces, failure: failure, delay: delay, blocksAfter: blocksAfter, log: log)
+        let executor = Executor(pieces: pieces, failure: failure, delay: delay, blocksAfter: blocksAfter, log: log)
+        executor.markers = markers
+        return executor
     }
 
     final class Executor: SpeechSynthesisExecutor {
@@ -193,6 +198,14 @@ struct FakeModel: SpeechSynthesisModel {
         let blocksAfter: Int?
         let log: Log
         let index = Mutex(0)
+        nonisolated(unsafe) var markers: [[SpeechSynthesisWordMarker]]?
+
+        func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
+            guard let markers else { return nil }
+            // The synthesizer calls this method after a call to `next()`, so the index is one more than the call's.
+            let call = index.withLock { $0 } - 1
+            return markers.indices.contains(call) ? markers[call] : []
+        }
 
         init(pieces: [AudioSamples], failure: FakeEngineError?, delay: Duration?, blocksAfter: Int?, log: Log) {
             self.pieces = pieces
