@@ -12,7 +12,10 @@ import Testing
 /// A test that needs a second voice or a voice for a language records a known issue when there is none.
 /// No test compares samples with stored values: the tests check the format, that the speech is not silent,
 /// and how one result relates to another.
-@Suite(.enabled(if: !AVSpeechSynthesisVoice.speechVoices().isEmpty), .timeLimit(.minutes(2)))
+///
+/// The tests run one at a time. The system makes speech for all of a machine's processes,
+/// and several long texts at the same time made the first audio of one arrive after more than 10 seconds.
+@Suite(.enabled(if: !AVSpeechSynthesisVoice.speechVoices().isEmpty), .serialized, .timeLimit(.minutes(2)))
 struct SystemSpeechSynthesisModelTests {
     let synthesizer = SpeechSynthesizer()
     static let sentence = "The quick brown fox jumps over the lazy dog."
@@ -398,7 +401,7 @@ struct SystemSpeechSynthesisModelTests {
             while let piece = try await executor.next() { frameCount += piece.frameCount }
             return frameCount
         }
-        try await TestAudio.wait { executor.queue.callbackCount > 0 }
+        try await TestAudio.wait(for: .seconds(30)) { executor.queue.callbackCount > 0 }
         #expect(executor.isWriting)
         task.cancel()
         await #expect(throws: CancellationError.self) {
