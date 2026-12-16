@@ -72,7 +72,8 @@ public struct SpeechSynthesizer: Sendable {
     /// Speaks a text and writes the speech to an audio file.
     ///
     /// The destination's path extension selects the file type:
-    /// `wav` and `caf` hold Float32 samples and so hold the speech exactly;
+    /// `wav` holds 16-bit integers, which most programs read;
+    /// `caf` holds Float32 samples and so holds the speech exactly;
     /// `m4a` holds AAC, which is smaller and is not exact.
     /// A destination cannot be a directory.
     /// A destination that is a symbolic link must have the extension of the file that it names.

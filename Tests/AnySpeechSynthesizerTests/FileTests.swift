@@ -8,18 +8,53 @@ import Testing
 /// Tests of file output. They write to a new directory in the system's temporary directory.
 @Suite(.timeLimit(.minutes(1)))
 struct FileTests {
-    @Test(arguments: ["wav", "caf"])
-    func aPCMFileHoldsTheSpeechExactly(fileExtension: String) async throws {
+    @Test func aCAFFileHoldsTheSpeechExactly() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         let model = FakeModel()
-        let url = scratch.file("speech.\(fileExtension)")
+        let url = scratch.file("speech.caf")
         try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url)
 
         let file = try TestAudio.read(url)
         #expect(file.sampleRate == 24_000)
         #expect(file.channels == [model.samples])
-        #expect(try scratch.contents() == ["speech.\(fileExtension)"])
+        #expect(try scratch.contents() == ["speech.caf"])
+        let fileFormat = try AVAudioFile(forReading: url).fileFormat
+        let format = fileFormat.streamDescription.pointee
+        #expect(format.mFormatID == kAudioFormatLinearPCM)
+        #expect(format.mBitsPerChannel == 32)
+        #expect(format.mFormatFlags & kAudioFormatFlagIsFloat != 0)
+    }
+
+    @Test func aWAVFileHoldsSixteenBitIntegers() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        var model = FakeModel()
+        // A sample above full scale is limited, and does not wrap to a negative value.
+        model.pieces.append(AudioSamples([1.5, -1.5, 1, -1, 0], sampleRate: 24_000))
+        let url = scratch.file("speech.wav")
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url)
+
+        let fileFormat = try AVAudioFile(forReading: url).fileFormat
+        let format = fileFormat.streamDescription.pointee
+        #expect(format.mFormatID == kAudioFormatLinearPCM)
+        #expect(format.mBitsPerChannel == 16)
+        #expect(format.mFormatFlags & kAudioFormatFlagIsFloat == 0)
+        #expect(format.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0)
+        #expect(format.mSampleRate == 24_000)
+        #expect(format.mChannelsPerFrame == 1)
+        // Each frame is 2 bytes. The header that `AVAudioFile` writes is 4,096 bytes with its padding.
+        let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
+        #expect((44 ... 4_096).contains(size - 2 * model.samples.count), "\(size)")
+
+        // Each sample is the nearest of 65,536 levels.
+        let file = try TestAudio.read(url)
+        let expected = model.samples.map { min(max($0, -1), 1) }
+        #expect(file.channels[0].count == expected.count)
+        let error = zip(file.channels[0], expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+        #expect(error <= 1.0 / 32_767, "\(error)")
+        #expect(file.channels[0].suffix(5).map { $0.rounded() } == [1, -1, 1, -1, 0])
+        #expect(try scratch.contents() == ["speech.wav"])
     }
 
     @Test func anM4AFileHoldsTheSpeechAtItsLength() async throws {
@@ -39,7 +74,7 @@ struct FileTests {
     @Test func aFileReplacesAnExistingFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
-        let url = scratch.file("speech.wav")
+        let url = scratch.file("speech.caf")
         try Data("old".utf8).write(to: url)
         let model = FakeModel()
         try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url)
@@ -248,17 +283,17 @@ struct FileTests {
         let scratch = try Scratch()
         defer { scratch.remove() }
         try FileManager.default.createDirectory(at: scratch.file("folder"), withIntermediateDirectories: false)
-        let target = scratch.file("folder/target.wav")
+        let target = scratch.file("folder/target.caf")
         try Data("old".utf8).write(to: target)
-        let link = scratch.file("link.wav")
+        let link = scratch.file("link.caf")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
         let model = FakeModel()
 
         try await SpeechSynthesizer(model: model).synthesize("Hello.", to: link)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == target.path)
         #expect(try TestAudio.read(target).channels == [model.samples])
-        #expect(try scratch.contents() == ["folder", "link.wav"])
-        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.file("folder").path) == ["target.wav"])
+        #expect(try scratch.contents() == ["folder", "link.caf"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.file("folder").path) == ["target.caf"])
     }
 
     @Test func aDirectoryThatDoesNotExistIsAnErrorBeforeTheModelWorks() async throws {

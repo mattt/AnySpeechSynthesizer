@@ -34,7 +34,9 @@ enum AudioFile {
 
     /// Creates a file whose type comes from the path extension of its location.
     ///
-    /// WAV and CAF files hold Float32 samples, so they hold the synthesizer's output exactly.
+    /// A WAV file holds 16-bit integers, which is the usual form of a WAV file of speech
+    /// and the form that most programs read. `AVAudioFile` converts the samples and limits them to full scale.
+    /// A CAF file holds Float32 samples, so it holds the synthesizer's output exactly.
     /// An M4A file holds AAC, which is smaller and not exact.
     ///
     /// - Throws: The error of `AVAudioFile`, unchanged.
@@ -44,7 +46,13 @@ enum AudioFile {
             AVNumberOfChannelsKey: Int(format.channelCount),
         ]
         switch url.pathExtension.lowercased() {
-        case "wav", "caf":
+        case "wav":
+            settings[AVFormatIDKey] = kAudioFormatLinearPCM
+            settings[AVLinearPCMBitDepthKey] = 16
+            settings[AVLinearPCMIsFloatKey] = false
+            settings[AVLinearPCMIsBigEndianKey] = false
+            settings[AVLinearPCMIsNonInterleaved] = false
+        case "caf":
             settings[AVFormatIDKey] = kAudioFormatLinearPCM
             settings[AVLinearPCMBitDepthKey] = 32
             settings[AVLinearPCMIsFloatKey] = true

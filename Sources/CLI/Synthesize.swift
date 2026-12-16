@@ -7,7 +7,7 @@ struct Synthesize: CancellableCommand {
         abstract: "Speak a text aloud, or write the speech to a file with --output.",
         discussion: """
             Without a text argument, the command reads the text from standard input. \
-            The extension of the output file selects its type: wav and caf are exact, and m4a is AAC. \
+            The extension of the output file selects its type: wav is 16-bit, caf is exact Float32, and m4a is AAC. \
             The file has the model's own sample rate unless --sample-rate names another.
             """
     )

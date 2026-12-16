@@ -40,8 +40,8 @@ The library has no dependencies.
 ### Write a file
 
 Choose the format by filename extension.
-`.wav` and `.caf` preserve Float32 samples exactly,
-without conversion to 16-bit integers.
+`.wav` holds 16-bit integers, which most software reads.
+`.caf` preserves Float32 samples exactly.
 Use `.m4a` for smaller, lossy AAC files.
 
 ```swift
