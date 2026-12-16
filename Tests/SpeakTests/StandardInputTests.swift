@@ -20,14 +20,25 @@ struct StandardInputTests {
     }
 
     /// Starts the command with a pipe for its standard input.
-    func start(arguments: [String]) throws -> (process: Process, input: Pipe, errors: Pipe, exit: AsyncStream<Void>) {
+    ///
+    /// - Parameter readyFile: A file that the command creates when it waits for standard input.
+    func start(
+        arguments: [String],
+        readyFile: URL? = nil,
+        output: Pipe? = nil
+    ) throws -> (process: Process, input: Pipe, errors: Pipe, exit: AsyncStream<Void>) {
         let process = Process()
         process.executableURL = Self.products.appending(path: "speak")
         process.arguments = arguments
+        if let readyFile {
+            var environment = ProcessInfo.processInfo.environment
+            environment["SPEAK_READY_FILE"] = readyFile.path
+            process.environment = environment
+        }
         let input = Pipe()
         let errors = Pipe()
         process.standardInput = input
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = output ?? FileHandle.nullDevice
         process.standardError = errors
         let (exit, finish) = AsyncStream<Void>.makeStream()
         process.terminationHandler = { _ in finish.finish() }
@@ -50,9 +61,20 @@ struct StandardInputTests {
         let scratch = try makeScratch()
         defer { try? FileManager.default.removeItem(at: scratch) }
         let output = scratch.appending(path: "speech.wav")
-        let (process, input, errors, exit) = try start(arguments: ["--output", output.path])
-        // Give the command time to install its signal handlers and to start the read.
-        try await Task.sleep(for: .seconds(1))
+        // The command creates this file after it installs its signal handlers and starts the read.
+        let readyFile = FileManager.default.temporaryDirectory.appending(path: "SpeakTests-ready-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: readyFile) }
+        let (process, input, errors, exit) = try start(arguments: ["--output", output.path], readyFile: readyFile)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(20)
+        while !FileManager.default.fileExists(atPath: readyFile.path), clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard FileManager.default.fileExists(atPath: readyFile.path) else {
+            Issue.record("The command did not start its read of standard input in 20 seconds.")
+            kill(process.processIdentifier, SIGKILL)
+            return
+        }
         #expect(process.isRunning)
         // The writing end of the pipe stays open, so the read does not end by itself.
         kill(process.processIdentifier, signal)
@@ -100,5 +122,18 @@ struct StandardInputTests {
         } when: {
             message.contains("no voice")
         }
+    }
+
+    @Test func prepareHasNothingToInstallForTheSystemModel() async throws {
+        let output = Pipe()
+        let (process, _, errors, exit) = try start(arguments: ["prepare", "--model", "system"], output: output)
+        await waitForExit(of: process, exit)
+
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 0)
+        let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(printed == "nothing to install\n")
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(message.isEmpty)
     }
 }

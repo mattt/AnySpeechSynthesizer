@@ -3,6 +3,12 @@ import Synchronization
 
 /// Reads standard input in a way that a cancelled task can leave.
 enum StandardInput {
+    /// The name of an environment variable with the path of a file.
+    ///
+    /// When the variable is set, the command creates the file when a read of standard input waits
+    /// and a cancellation can end the wait. The package's tests use it; the command's help does not list it.
+    static let readyFileVariable = "SPEAK_READY_FILE"
+
     /// Reads standard input to its end.
     ///
     /// A read of a pipe or a terminal blocks until the writer closes it, and nothing can interrupt the read.
@@ -17,6 +23,10 @@ enum StandardInput {
                 guard result.wait(with: continuation) else { return }
                 Thread.detachNewThread {
                     result.finish(.success(FileHandle.standardInput.readDataToEndOfFile()))
+                }
+                // The package's tests wait for this file before they send a signal.
+                if let path = ProcessInfo.processInfo.environment[readyFileVariable] {
+                    FileManager.default.createFile(atPath: path, contents: nil)
                 }
             }
         } onCancel: {
