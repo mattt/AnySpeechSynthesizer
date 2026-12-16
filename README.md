@@ -30,7 +30,7 @@ which turns speech into text.
 
 ## Requirements
 
-- Swift 6.2 or later
+- Swift 6.3 or later, with Xcode 26.4 or later
 - macOS 26 or later, or iOS 26 or later
 
 ## Installation
