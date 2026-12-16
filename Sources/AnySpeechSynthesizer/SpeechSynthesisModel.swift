@@ -1,0 +1,201 @@
+/// A type that describes a speech synthesis engine and makes an executor for each text.
+///
+/// A ``SpeechSynthesizer`` works with any conforming type.
+/// The package has ``SystemSpeechSynthesisModel``.
+/// Your own model conforms in the same way,
+/// whether it is part of the system, runs downloaded weights on the device, or calls a hosted service:
+///
+/// - A model that needs files reports them in ``availability``
+///   and returns a request from ``assetInstallationRequest()``.
+///   It never downloads in ``makeExecutor(for:)``.
+/// - A model for a hosted service keeps its credentials and its `URLSession`,
+///   and its executor returns the audio of the response as it arrives.
+///
+/// A model is a value that is cheap to create.
+/// Creating a model does not load weights or use the network.
+public protocol SpeechSynthesisModel: Sendable {
+    /// The reasons for which this model can be unavailable.
+    associatedtype UnavailableReason
+
+    /// The options that only this type of model has.
+    ///
+    /// The default is `Never`, for a model with no options of its own.
+    associatedtype CustomSynthesisOptions: AnySpeechSynthesizer.CustomSynthesisOptions = Never
+
+    /// Whether the model is ready to synthesize speech.
+    var availability: Availability<UnavailableReason> { get }
+
+    /// The markup and the options that the model supports.
+    ///
+    /// The default is plain text only, with no change of rate or pitch.
+    var capabilities: SpeechSynthesisCapabilities { get }
+
+    /// The attribution and license of the model, for an app to show, or `nil` when the model needs none.
+    ///
+    /// The default is `nil`.
+    var attribution: String? { get }
+
+    /// Returns a request that installs the model's assets,
+    /// or `nil` when the model needs none or they are installed.
+    ///
+    /// The default implementation returns `nil`.
+    ///
+    /// - Throws: An error when the model cannot run on this device.
+    func assetInstallationRequest() async throws -> AssetInstallationRequest?
+
+    /// Returns the voices that the model can speak with.
+    ///
+    /// A model returns its voices whether or not its assets are installed, if it can.
+    ///
+    /// - Throws: An error when the model cannot list its voices, such as a service that is not reachable.
+    func voices() async throws -> [SpeechSynthesizer.Voice]
+
+    /// Makes an executor that speaks one text.
+    ///
+    /// The synthesizer checks the request before it calls this method:
+    /// the text is not empty, the model accepts its markup,
+    /// and the model supports the options that are set.
+    /// The model checks the voice, the language, and its own custom options.
+    ///
+    /// The executor does not apply ``SynthesisOptions/volume`` or ``SynthesisOptions/sampleRate``;
+    /// the synthesizer applies them to the audio that the executor returns.
+    ///
+    /// - Parameter request: The text, the voice, the options, and how the caller takes the audio.
+    /// - Returns: An executor that has returned no audio yet.
+    /// - Throws: An error when the model cannot serve the request.
+    func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor
+}
+
+extension SpeechSynthesisModel {
+    /// Plain text only, with no change of rate or pitch.
+    public var capabilities: SpeechSynthesisCapabilities { SpeechSynthesisCapabilities() }
+
+    /// No attribution.
+    public var attribution: String? { nil }
+
+    /// Returns `nil`, for a model that needs no assets.
+    public func assetInstallationRequest() async throws -> AssetInstallationRequest? { nil }
+
+    /// Whether the model is ready to synthesize speech.
+    public var isAvailable: Bool {
+        if case .available = availability {
+            return true
+        } else {
+            return false
+        }
+    }
+}
+
+extension SpeechSynthesisModel where UnavailableReason == Never {
+    /// Always available, for a model that has no reason to be unavailable.
+    public var availability: Availability<UnavailableReason> { .available }
+}
+
+/// The markup and the options that a speech synthesis model supports.
+///
+/// The synthesizer reads these values before it asks a model for an executor,
+/// and it refuses a request that the model does not support.
+public struct SpeechSynthesisCapabilities: Sendable, Hashable {
+    /// The markup that the model accepts.
+    public var markup: Set<SpeechText.Markup>
+
+    /// Whether the model applies ``SynthesisOptions/rate``.
+    public var adjustsRate: Bool
+
+    /// Whether the model applies ``SynthesisOptions/pitch``.
+    public var adjustsPitch: Bool
+
+    /// Creates capabilities.
+    ///
+    /// - Parameters:
+    ///   - markup: The markup that the model accepts.
+    ///   - adjustsRate: Whether the model applies ``SynthesisOptions/rate``.
+    ///   - adjustsPitch: Whether the model applies ``SynthesisOptions/pitch``.
+    public init(
+        markup: Set<SpeechText.Markup> = [.plain],
+        adjustsRate: Bool = false,
+        adjustsPitch: Bool = false
+    ) {
+        self.markup = markup
+        self.adjustsRate = adjustsRate
+        self.adjustsPitch = adjustsPitch
+    }
+}
+
+/// The text, the voice, and the options of one run of a model.
+public struct SpeechSynthesisRequest: Sendable, Equatable {
+    /// How the caller takes the audio of a run.
+    ///
+    /// Some models have modes that need the whole utterance before they return any of it,
+    /// such as a choice among several takes.
+    /// A model uses such a mode only when the delivery is ``whole``.
+    public enum Delivery: Sendable, Hashable {
+        /// The caller plays or forwards the audio while the model makes it.
+        /// Return each piece as soon as it exists.
+        ///
+        /// ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(SpeechText,_,_)`` and
+        /// ``SpeechSynthesizer/speak(_:voice:options:)-(SpeechText,_,_)`` use this delivery.
+        case incremental
+
+        /// The caller waits for all of the audio, for a file or one buffer.
+        /// The time to the first piece does not matter.
+        case whole
+    }
+
+    /// The text to speak.
+    public var text: SpeechText
+
+    /// The voice to speak with, or `nil` for the model's default voice.
+    public var voice: SpeechSynthesizer.Voice?
+
+    /// The options for the run.
+    public var options: SynthesisOptions
+
+    /// How the caller takes the audio.
+    public var delivery: Delivery
+
+    /// Creates a request.
+    ///
+    /// - Parameters:
+    ///   - text: The text to speak.
+    ///   - voice: The voice to speak with, or `nil` for the model's default voice.
+    ///   - options: The options for the run.
+    ///   - delivery: How the caller takes the audio.
+    public init(
+        text: SpeechText,
+        voice: SpeechSynthesizer.Voice? = nil,
+        options: SynthesisOptions = SynthesisOptions(),
+        delivery: Delivery = .incremental
+    ) {
+        self.text = text
+        self.voice = voice
+        self.options = options
+        self.delivery = delivery
+    }
+}
+
+/// A type that speaks one text and returns the audio in pieces.
+///
+/// The synthesizer calls ``next()`` until it returns `nil`.
+/// The synthesizer's calls never overlap: it waits for one call to return before it makes the next.
+///
+/// The synthesizer pulls the audio, so an executor that makes audio on demand
+/// does no work that nobody waits for, and holds no audio that nobody has read.
+/// An executor for an engine that cannot wait, such as the system's, holds the audio that is not read yet.
+///
+/// An executor has no method to cancel it.
+/// To stop early, the synthesizer makes no more calls and releases the executor,
+/// and a cancelled task cancels the call that is running.
+/// Free the engine's resources in the executor's deinitializer,
+/// and check `Task.isCancelled` between the steps of a long call.
+///
+/// Every piece of one run has the same sample rate and channel count.
+/// A piece can have any number of frames.
+public protocol SpeechSynthesisExecutor: Sendable {
+    /// Returns the next piece of speech, or `nil` after the last piece.
+    ///
+    /// - Returns: Audio with any number of frames, or `nil` when the text is spoken.
+    /// - Throws: An error when the engine fails, or `CancellationError` when the task is cancelled.
+    ///   After an error or `nil`, the synthesizer makes no more calls to the executor.
+    func next() async throws -> AudioSamples?
+}
