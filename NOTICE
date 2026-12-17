@@ -1,0 +1,61 @@
+AnySpeechSynthesizer
+
+This product includes software adapted from Caramel-2
+(https://huggingface.co/naklecha/caramel-2,
+revision c9d3330b16626cbbf49339387c67386326aed792),
+licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0):
+
+    Caramel-2
+    Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so)
+
+    This product includes the Caramel-2 model weights and inference code
+    developed by Cloudy (https://cloudy.so).
+
+    Distilled from VoxCPM2 by OpenBMB (Apache License 2.0).
+
+The adapted files are in Sources/AnySpeechSynthesizer, and they are compiled
+only with the MLX package trait:
+
+- Internal/Caramel/CaramelTokenizer.swift ports CaramelTokenizer and its
+  constants from caramel.py.
+- Internal/Caramel/CaramelConfiguration.swift describes the keys of
+  config.json that caramel.py reads.
+- Internal/Caramel/CaramelTransformer.swift ports RotaryTable, Attention,
+  SwiGLU, TransformerBlock, and TransformerStack from caramel.py.
+- Internal/Caramel/CaramelAcousticModel.swift ports BottleneckQuantizer,
+  PatchEncoder, TimeMLP, FlowEstimator, and CaramelAcousticModel from
+  caramel.py, and the two steps that CaramelEngine compiles.
+- Internal/Caramel/CaramelSampler.swift ports _guidance_schedule from
+  caramel.py. The schedule follows src/voxcpm/modules/locdit/unified_cfm.py
+  in VoxCPM (https://github.com/OpenBMB/VoxCPM), Copyright OpenBMB,
+  licensed under the Apache License, Version 2.0.
+- Internal/Caramel/CaramelVocoder.swift ports _snake, _cconv, and
+  CaramelVocoder from caramel.py.
+- Internal/Caramel/CaramelRuntime.swift ports the loading of the files and
+  the loop that makes the patches of a run from CaramelEngine in caramel.py.
+- Models/CaramelSpeechSynthesisModel.swift copies the descriptions of the six
+  tones, the default seed, and the default numbers of steps from caramel.py.
+- Internal/Caramel/CaramelAssetStore.swift copies the repository, the
+  revision, and the name, size, and SHA-256 digest of each of the five files
+  from the records of the Hugging Face repository.
+
+Changes from the original: the code is rewritten in Swift for MLX Swift; the
+byte-pair encoder is new code that replaces the tokenizers package; a run
+makes one patch for each call; the noise of a run comes from a key of its own;
+the text is spoken one sentence in each run; and only one take without
+loudness mastering is ported, so the code that makes four takes, scores them,
+and masters the audio is not included.
+Each adapted file starts with a notice that states its source and its changes.
+
+scripts/caramel_reference.py imports caramel.py, which it does not contain,
+and repeats the statements of CaramelEngine._patches to record their values.
+The files in Tests/AnySpeechSynthesizerTests/Caramel/Fixtures hold values
+that this script computed with caramel.py, and config.json there is a copy of
+Caramel-2's config.json.
+
+The model weights are not part of this repository. The code downloads them
+from https://huggingface.co/naklecha/caramel-2 when an application asks for
+them. They are under the Apache License, Version 2.0, with the notice above.
+An application that distributes the weights, or a changed copy of them,
+must include that license and that notice.

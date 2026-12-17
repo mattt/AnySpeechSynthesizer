@@ -1,0 +1,97 @@
+#if MLX
+    import Foundation
+    import Testing
+
+    @testable import AnySpeechSynthesizer
+
+    /// Tests of the tokenizer against the tokens that Python's `tokenizers` package gives.
+    @Suite struct CaramelTokenizerTests {
+        /// A small tokenizer file with the settings of Caramel-2's file, so the test needs no download.
+        @Test func smallTokenizerGivesPythonsTokens() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            let cases = try CaramelFixture.decode([CaramelFixture.TokenCase].self, from: "small-token-ids.json")
+            #expect(cases.count >= 16)
+            for item in cases {
+                #expect(try tokenizer.encode(item.text, readsPauseTags: true) == item.ids, "\(item.text)")
+            }
+        }
+
+        /// Caramel-2's own tokenizer file, when the model's files are installed.
+        @Test(.enabled(if: CaramelFixture.isInstalled))
+        func installedTokenizerGivesPythonsTokens() throws {
+            let file = CaramelFixture.installedDirectory.appending(path: CaramelCheckpoint.Path.tokenizer)
+            let tokenizer = try CaramelTokenizer(contentsOf: file)
+            let cases = try CaramelFixture.decode([CaramelFixture.TokenCase].self, from: "token-ids.json")
+            #expect(cases.count >= 16)
+            for item in cases {
+                #expect(try tokenizer.encode(item.text, readsPauseTags: true) == item.ids, "\(item.text)")
+            }
+        }
+
+        @Test func pauseTagsAreTokensOnlyWhenTheCallerAsks() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            let pauses = Set(CaramelTokenizer.pauseTokens.map(\.token))
+            let text = "one <p:500> two<p:200>"
+            let tagged = try tokenizer.encode(text, readsPauseTags: true)
+            #expect(tagged.filter(pauses.contains) == [73443, 73442])
+            // Each part between two tags is encoded by itself, without the whitespace around it.
+            let parts =
+                try tokenizer.encode("one", readsPauseTags: false)
+                + [73443] + tokenizer.encode("two", readsPauseTags: false).dropFirst() + [73442]
+            #expect(tagged == parts)
+
+            let plain = try tokenizer.encode(text, readsPauseTags: false)
+            #expect(plain.allSatisfy { !pauses.contains($0) })
+            #expect(plain.count > tagged.count)
+        }
+
+        @Test func everyTextStartsWithTheFirstToken() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            #expect(try tokenizer.encode("a", readsPauseTags: false).first == CaramelTokenizer.beginningOfText)
+            #expect(try tokenizer.encode("<p:900>", readsPauseTags: true) == [1, 73444])
+        }
+
+        @Test func whitespaceIsTrimmedAndCollapsedAsInPython() {
+            #expect(CaramelTokenizer.collapsingWhitespace("  a \t\n b\u{00A0}\u{2003}c\u{1C}d  ") == "a b c d")
+            #expect(CaramelTokenizer.collapsingWhitespace(" \n\t ") == "")
+            // A zero-width space is not whitespace in Python.
+            #expect(CaramelTokenizer.collapsingWhitespace("a\u{200B}b") == "a\u{200B}b")
+        }
+
+        @Test func textWithOnlyWhitespaceIsRefused() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            #expect {
+                try tokenizer.encode(" \n ", readsPauseTags: true)
+            } throws: { error in
+                (error as? SpeechSynthesisError)?.kind == .invalidText
+            }
+        }
+
+        @Test func pauseTagRangesAreInCodeUnits() {
+            let units = Array("\u{1F600}<p:200>x<p:300><p:900>".utf16)
+            #expect(CaramelTokenizer.pauseTagRanges(in: units) == [2 ..< 9, 17 ..< 24])
+        }
+
+        @Test(arguments: [
+            #""byte_fallback":true"#,
+            #""type":"Prepend","prepend":"▁""#,
+            #""pre_tokenizer":null"#,
+        ])
+        func fileWithOtherSettingsIsRefused(setting: String) throws {
+            var json = String(decoding: try CaramelFixture.data("small-tokenizer.json"), as: UTF8.self)
+            let replacement: String =
+                switch setting {
+                case #""byte_fallback":true"#: #""byte_fallback":false"#
+                case #""pre_tokenizer":null"#: #""pre_tokenizer":{"type":"Whitespace"}"#
+                default: #""type":"Prepend","prepend":"_""#
+                }
+            #expect(json.contains(setting))
+            json = json.replacing(setting, with: replacement)
+            #expect {
+                try CaramelTokenizer(data: Data(json.utf8))
+            } throws: { error in
+                (error as? SpeechSynthesisError)?.kind == .unsupportedConfiguration
+            }
+        }
+    }
+#endif

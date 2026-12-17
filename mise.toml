@@ -1,14 +1,25 @@
 # Swift comes from Xcode, not from mise.
-# No task downloads a model, and the package has no model to download yet.
-# A task that downloads one must say so in its description.
+# No task downloads a model unless its description says so.
+# MLX tasks need Apple silicon and the Metal toolchain.
+#
+# The build and test tasks pass --only-use-versions-from-resolved-file.
+# SwiftPM saves pins only for the traits of the current build,
+# so without the flag a build without the MLX trait removes the MLX pins from Package.resolved.
+# With the flag, SwiftPM reads the file and does not write it.
+# A build without the trait then also fetches the MLX packages, but does not compile them.
+# To change a version, run `xcrun swift package --traits MLX update` and commit the file.
 
 [tasks.setup]
 description = "Resolve Swift package dependencies"
-run = "mise run _swift -- package resolve"
+run = "mise run _swift -- package resolve --only-use-versions-from-resolved-file"
 
 [tasks.build]
 description = "Build the library and the speak command"
-run = "mise run _swift -- build"
+run = "mise run _swift -- build --only-use-versions-from-resolved-file"
+
+[tasks."build:mlx"]
+description = "Build the library and the speak command with the MLX trait, which adds the Caramel-2 model"
+run = "mise run _swift:mlx -- build --only-use-versions-from-resolved-file --traits MLX"
 
 [tasks."build:ios"]
 description = "Compile the library for iOS without code signing"
@@ -16,7 +27,16 @@ run = "xcodebuild build -scheme AnySpeechSynthesizer -destination 'generic/platf
 
 [tasks.test]
 description = "Run the tests, which use the system's voices and need no download, network, or audio file"
-run = "mise run _swift -- test"
+run = "mise run _swift -- test --only-use-versions-from-resolved-file"
+
+[tasks."test:mlx"]
+description = "Run the tests with the MLX trait and its GPU tests, which need no model download"
+env = { ENABLE_MLX_TESTS = "1" }
+run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX"
+
+[tasks."prepare:caramel"]
+description = "Download and verify the files of Caramel-2 (2.4 GB) in the Hugging Face cache"
+run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX speak prepare --model caramel"
 
 [tasks.lint]
 description = "Check the formatting of the Swift sources"
@@ -31,6 +51,31 @@ hide = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+
+exec xcrun swift "$@"
+'''
+
+# SwiftPM compiles MLX's Metal shaders, so it needs the Metal compiler.
+# When Xcode does not find it, this helper looks for the downloaded toolchain.
+[tasks."_swift:mlx"]
+hide = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! xcrun --find metal >/dev/null 2>&1; then
+    metal_bin=""
+    for candidate in /private/var/run/com.apple.security.cryptexd/mnt/*MetalToolchain*/Metal.xctoolchain/usr/bin; do
+        if [ -x "$candidate/metal" ]; then
+            metal_bin="$candidate"
+        fi
+    done
+    if [ -z "$metal_bin" ]; then
+        echo "error: Metal compiler not found. Run: xcodebuild -downloadComponent MetalToolchain" >&2
+        exit 1
+    fi
+    export PATH="$metal_bin:$PATH"
+fi
 
 exec xcrun swift "$@"
 '''

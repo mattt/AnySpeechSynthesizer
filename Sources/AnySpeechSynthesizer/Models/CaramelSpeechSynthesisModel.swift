@@ -1,0 +1,451 @@
+// This file is adapted from Caramel-2 (https://huggingface.co/naklecha/caramel-2,
+// revision c9d3330b16626cbbf49339387c67386326aed792),
+// Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so), licensed under the Apache License, Version 2.0.
+// It copies the descriptions of the six tones in `STYLES`, the default seed, and the default numbers of steps
+// of `stream` and `generate` in `caramel.py`.
+// This file was changed from the original:
+// the model type, its options, and the plan that cuts a text into sentences are new code in Swift.
+// See the NOTICE file.
+
+#if MLX
+    import Foundation
+
+    /// A model that speaks English with Caramel-2, which runs on the GPU with MLX.
+    ///
+    /// The type exists when the package is built with the `MLX` trait.
+    /// Caramel-2 is a text-to-speech model by Cloudy, distilled from VoxCPM2 by OpenBMB.
+    /// It has 1.1 billion parameters, two voices, and six tones, and it gives mono audio at 48 kHz.
+    /// The package runs a Swift port of Cloudy's `caramel.py`.
+    ///
+    /// The model needs five files (2.4 GB), which synthesis never downloads.
+    /// Install them first:
+    ///
+    /// ```swift
+    /// let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+    /// if let request = try await synthesizer.assetInstallationRequest() {
+    ///     try await request.downloadAndInstall()
+    /// }
+    /// try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")
+    /// ```
+    ///
+    /// ## Voices and tones
+    ///
+    /// ``voices()`` returns two English voices, `caramel-2-female` and `caramel-2-male`.
+    /// With no voice, the model speaks with `caramel-2-female`.
+    /// A voice is a stored prefix of the model, so the model cannot copy another voice.
+    ///
+    /// A tone is a description that the model reads before the text.
+    /// Set one in the custom options:
+    ///
+    /// ```swift
+    /// var options = SynthesisOptions()
+    /// options[custom: CaramelSpeechSynthesisModel.self] = .init(tone: .happy)
+    /// ```
+    ///
+    /// ## Text
+    ///
+    /// The model reads the text as it is written, so write numbers and abbreviations as words.
+    /// It makes more mistakes in a long text, so the model speaks one sentence at a time,
+    /// with the same cuts as a text that arrives in pieces.
+    /// Each sentence is a new run with the same seed. Intonation does not carry from one sentence to the next.
+    ///
+    /// With the markup ``SpeechText/Markup/caramel``,
+    /// the tags `<p:200>`, `<p:500>`, and `<p:900>` ask for a short, a medium, or a long pause.
+    /// The model treats a tag as a hint, and the length of the pause varies.
+    /// In plain text, the model does not read these characters as tags.
+    ///
+    /// The model has one speed and one pitch, so it ignores ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch``.
+    ///
+    /// ## Audio
+    ///
+    /// The audio is mono at 48 kHz, in pieces of 320 milliseconds.
+    /// The model makes each piece when the synthesizer asks for it,
+    /// so a stream starts to play before the text is spoken, and a slow reader holds no audio back.
+    /// A stream or playback uses 7 sampling steps for each piece, and a file or one value uses 16,
+    /// as `stream` and `generate` do in Cloudy's code.
+    /// Set ``CustomSynthesisOptions/steps`` to choose.
+    /// The model reports no word timing, so the audio has no word markers.
+    ///
+    /// ## What this version does not do
+    ///
+    /// Cloudy's `generate` makes four takes of a text, keeps the one that scores best, and masters its loudness.
+    /// This version makes one take and returns it at the vocoder's own level, as Cloudy's `stream` does.
+    /// It also does not expand numbers, and it does not run on iOS.
+    ///
+    /// ## Memory
+    ///
+    /// The weights use about 2.3 GB of memory.
+    /// Runs share the loaded weights, and the model admits one run at a time:
+    /// a second run waits until the first has returned its last piece or is released.
+    /// The weights stay loaded for 30 seconds after the last run ends,
+    /// so that the sentences of a text that arrives in pieces do not each load them.
+    /// While the weights are loaded, the model limits MLX's cache of free GPU buffers to 256 MB,
+    /// unless the limit is already lower.
+    /// The limit is one setting for the process, so it also applies to other MLX code in the app during that time.
+    ///
+    /// ## License
+    ///
+    /// Caramel-2's code and weights have the Apache License, Version 2.0.
+    /// Show ``attribution`` in your app's acknowledgments.
+    /// The package downloads the weights from Hugging Face and does not contain them.
+    /// An app that contains the weights, or hosts a copy of them, distributes them,
+    /// and must include Caramel-2's `LICENSE` and `NOTICE` files.
+    public struct CaramelSpeechSynthesisModel: SpeechSynthesisModel {
+        /// A reason for which the model is unavailable.
+        public enum UnavailableReason: Sendable, Hashable {
+            /// The model's files are not installed.
+            /// Install them with ``CaramelSpeechSynthesisModel/assetInstallationRequest()``.
+            case assetsNotInstalled
+
+            /// An installation of the model's files is running.
+            case assetsInstalling
+
+            /// The Mac does not have Apple silicon, which MLX needs.
+            case unsupportedHardware
+
+            /// The system is not macOS. The model runs on macOS only.
+            case unsupportedPlatform
+        }
+
+        /// A way of speaking, which the model reads as a description before the text.
+        ///
+        /// The package defines the six tones of Cloudy's code.
+        /// Cloudy states results for those six only.
+        /// The model reads any English description, so you can write your own with ``init(description:)``.
+        public struct Tone: Sendable, Hashable {
+            /// The description that the model reads, or an empty string for the normal tone.
+            public let description: String
+
+            /// Creates a tone from a description in English, such as "calm and quiet".
+            ///
+            /// A description with parentheses or line breaks is an error of the kind
+            /// ``SpeechSynthesisError/Kind/unsupportedConfiguration`` when the model makes an executor,
+            /// because the model reads the description in parentheses.
+            ///
+            /// - Parameter description: The description, or an empty string for the normal tone.
+            public init(description: String) {
+                self.description = description
+            }
+
+            /// The voice's own way of speaking, with no description.
+            public static let normal = Tone(description: "")
+            /// Thoughtful and warm, with little pauses.
+            public static let thinking = Tone(
+                description: "thoughtful and warm, speaking clearly with little pauses"
+            )
+            /// Warm and cheerful.
+            public static let happy = Tone(description: "warm, smiling, cheerful tone")
+            /// Joyful and animated.
+            public static let excited = Tone(
+                description: "joyful, warm and animated, speaking clearly at an easy pace"
+            )
+            /// Serious, lower, and slow.
+            public static let serious = Tone(description: "serious, lower pitched, slow and restrained")
+            /// Shouting over a long distance.
+            public static let shout = Tone(
+                description: "shouting loudly, projecting the voice over a long distance"
+            )
+        }
+
+        /// Settings of Caramel-2 that other models do not have.
+        ///
+        /// ```swift
+        /// var options = SynthesisOptions()
+        /// options[custom: CaramelSpeechSynthesisModel.self] = .init(tone: .serious, seed: 7)
+        /// ```
+        public struct CustomSynthesisOptions: AnySpeechSynthesizer.CustomSynthesisOptions {
+            /// The tone of the speech. The default of `nil` is ``Tone/normal``.
+            public var tone: Tone?
+
+            /// The seed of the noise that the model starts each piece of audio from.
+            ///
+            /// The same text, voice, tone, steps, and seed give the same speech on one machine.
+            /// Another seed gives another reading of the text.
+            /// The default of `nil` is 697, the seed of Cloudy's code.
+            public var seed: UInt64?
+
+            /// The number of sampling steps for each piece of audio, from 2 through 64.
+            ///
+            /// More steps take more time.
+            /// The default of `nil` is 7 for a stream or playback, and 16 for a file or one value.
+            /// A value outside the range is an error of the kind
+            /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
+            public var steps: Int?
+
+            /// Creates custom options.
+            ///
+            /// - Parameters:
+            ///   - tone: The tone of the speech.
+            ///   - seed: The seed of the noise.
+            ///   - steps: The number of sampling steps for each piece of audio.
+            public init(tone: Tone? = nil, seed: UInt64? = nil, steps: Int? = nil) {
+                self.tone = tone
+                self.seed = seed
+                self.steps = steps
+            }
+        }
+
+        let checkpoint: CaramelCheckpoint
+        let store: CaramelAssetStore
+
+        /// Creates a model without loading weights, and without file system or network access.
+        public init() {
+            self.init(checkpoint: .caramel2, store: .shared)
+        }
+
+        /// Creates a model with a specific checkpoint and store, for tests.
+        init(checkpoint: CaramelCheckpoint, store: CaramelAssetStore) {
+            self.checkpoint = checkpoint
+            self.store = store
+        }
+
+        /// The two voices of the model, which ``voices()`` returns.
+        static let voices: [SpeechSynthesizer.Voice] = [
+            SpeechSynthesizer.Voice(
+                id: "caramel-2-female",
+                name: "Caramel-2 Female",
+                languages: [Locale.Language(identifier: "en")],
+                gender: .female
+            ),
+            SpeechSynthesizer.Voice(
+                id: "caramel-2-male",
+                name: "Caramel-2 Male",
+                languages: [Locale.Language(identifier: "en")],
+                gender: .male
+            ),
+        ]
+
+        /// The attribution and license of the model, for an app to show.
+        public var attribution: String? {
+            """
+            Caramel-2. Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so). \
+            This product includes the Caramel-2 model weights and inference code developed by Cloudy \
+            (https://cloudy.so). \
+            Distilled from VoxCPM2 by OpenBMB (Apache License 2.0). \
+            Licensed under the Apache License, Version 2.0. \
+            https://huggingface.co/\(checkpoint.repository)
+            """
+        }
+
+        /// The number of bytes that the request from ``assetInstallationRequest()`` downloads
+        /// when none of the model's files is in the cache.
+        public var assetByteCount: Int64 { checkpoint.size }
+
+        /// Plain text, and text with Caramel-2's pause tags. The model has one speed and one pitch.
+        public var capabilities: SpeechSynthesisCapabilities {
+            SpeechSynthesisCapabilities(markup: [.plain, .caramel])
+        }
+
+        /// Whether the device can run the model and the model's files are installed.
+        ///
+        /// The check uses no network and computes no digest.
+        /// It reads the small record of the verification and the attributes of the five files.
+        public var availability: Availability<UnavailableReason> {
+            #if !os(macOS)
+                return .unavailable(.unsupportedPlatform)
+            #elseif !arch(arm64)
+                return .unavailable(.unsupportedHardware)
+            #else
+                if store.isInstalling(checkpoint) { return .unavailable(.assetsInstalling) }
+                return store.status(of: checkpoint) == .installed ? .available : .unavailable(.assetsNotInstalled)
+            #endif
+        }
+
+        /// Returns a request for the model's files (2.4 GB), or `nil` when the files are installed.
+        ///
+        /// This method downloads nothing.
+        /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the files
+        /// into the Hugging Face cache and verifies the size and the SHA-256 digest of each.
+        /// The total of the request's progress is the number of bytes of all the files,
+        /// so an app can ask the user before it starts the download.
+        /// A file that is already in the cache is verified and not downloaded again.
+        /// Requests that run at the same time share one download.
+        ///
+        /// The cache is `~/.cache/huggingface/hub`, or the directory that
+        /// the `HF_HUB_CACHE` or `HF_HOME` environment variable names.
+        /// In a sandboxed app, it is `Application Support/AnySpeechSynthesizer/HuggingFace/hub`
+        /// in the app's container, which the package excludes from backups.
+        ///
+        /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unavailableModel``
+        ///   when the device cannot run the model.
+        public func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+            switch availability {
+            case .available:
+                return nil
+            case .unavailable(.unsupportedPlatform), .unavailable(.unsupportedHardware):
+                throw unavailableError
+            case .unavailable(.assetsNotInstalled), .unavailable(.assetsInstalling):
+                break
+            }
+            let checkpoint = checkpoint
+            let store = store
+            // The request owns its progress object, which follows the shared installation.
+            let mirror = MirroredProgress(following: store.progress(for: checkpoint))
+            return AssetInstallationRequest(progress: mirror.progress) {
+                try await store.install(checkpoint)
+                withExtendedLifetime(mirror) {}
+            }
+        }
+
+        /// Returns the model's two voices. The method reads no file.
+        public func voices() async throws -> [SpeechSynthesizer.Voice] {
+            Self.voices
+        }
+
+        /// Makes an executor that speaks one text, one sentence at a time.
+        ///
+        /// The method checks the request as the synthesizer does,
+        /// so a direct call gets the same errors for an empty text, unsupported markup, and options out of range.
+        /// It loads the weights unless they are loaded, which takes a second or two, and it never downloads.
+        ///
+        /// - Throws: A ``SpeechSynthesisError`` of the kind
+        ///   ``SpeechSynthesisError/Kind/missingAssets`` when the model's files are not installed,
+        ///   ``SpeechSynthesisError/Kind/unavailableModel`` when the device cannot run the model,
+        ///   ``SpeechSynthesisError/Kind/voiceNotFound`` for a voice that the model does not have,
+        ///   ``SpeechSynthesisError/Kind/unsupportedLanguage`` for a request that has no voice
+        ///   and a language that is not English,
+        ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a custom option that is out of range.
+        public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            let plan = try CaramelPlan(request: request, capabilities: capabilities)
+            switch availability {
+            case .available:
+                break
+            case .unavailable(.unsupportedPlatform), .unavailable(.unsupportedHardware):
+                throw unavailableError
+            case .unavailable(.assetsNotInstalled), .unavailable(.assetsInstalling):
+                throw SpeechSynthesisError.missingAssets(
+                    "The files of Caramel-2 are not installed. Install them with assetInstallationRequest()."
+                )
+            }
+            let runtime = try await CaramelRuntime.shared(contentsOf: store.directory(for: checkpoint))
+            return CaramelSpeechExecutor(runtime: runtime, plan: plan)
+        }
+
+        private var unavailableError: SpeechSynthesisError {
+            #if os(macOS)
+                .unavailableModel("Caramel-2 needs a Mac with Apple silicon.")
+            #else
+                .unavailableModel("Caramel-2 runs on macOS only.")
+            #endif
+        }
+    }
+
+    extension SpeechText.Markup {
+        /// Plain text with Caramel-2's pause tags: `<p:200>`, `<p:500>`, and `<p:900>`.
+        ///
+        /// A tag asks ``CaramelSpeechSynthesisModel`` for a short, a medium, or a long pause.
+        /// The model treats a tag as a hint: the number is not a length in milliseconds that the model keeps.
+        /// Other characters are text to speak.
+        public static let caramel = SpeechText.Markup(rawValue: "caramel")
+    }
+
+    extension SpeechText {
+        /// Creates a text with Caramel-2's pause tags.
+        ///
+        /// ```swift
+        /// try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
+        /// ```
+        ///
+        /// - Parameter string: Text with the tags `<p:200>`, `<p:500>`, and `<p:900>`.
+        public static func caramel(_ string: String) -> SpeechText {
+            SpeechText(string, markup: .caramel)
+        }
+    }
+
+    /// What one executor speaks: the checked settings of a request, and its text in segments.
+    struct CaramelPlan: Sendable, Equatable {
+        /// The texts of the runs, in order. Each is one sentence, or a part of a long one.
+        var segments: [String]
+        /// Whether the model reads pause tags in the segments.
+        var readsPauseTags: Bool
+        /// The identifier of the voice.
+        var voice: String
+        /// The description of the tone, or an empty string for none.
+        var tone: String
+        var seed: UInt64
+        var steps: Int
+
+        /// The seed of Cloudy's code.
+        static let defaultSeed: UInt64 = 697
+        /// The steps of `stream` in Cloudy's code.
+        static let incrementalSteps = 7
+        /// The default steps of `generate` in Cloudy's code.
+        static let wholeSteps = 16
+        static let stepRange = 2 ... 64
+
+        /// Checks a request and plans its runs.
+        ///
+        /// - Throws: A ``SpeechSynthesisError`` for a request that the model refuses.
+        init(request: SpeechSynthesisRequest, capabilities: SpeechSynthesisCapabilities) throws {
+            try request.validate(for: capabilities)
+            let voices = CaramelSpeechSynthesisModel.voices
+            if let voice = request.voice {
+                guard voices.contains(where: { $0.id == voice.id }) else {
+                    throw SpeechSynthesisError.voiceNotFound(
+                        "Caramel-2 has no voice with the identifier \(voice.id). "
+                            + "Its voices are \(voices.map(\.id).joined(separator: " and "))."
+                    )
+                }
+                self.voice = voice.id
+            } else {
+                if let language = request.options.language {
+                    // The voices have one accent each, so a region in the language selects nothing.
+                    guard language.languageCode == Locale.LanguageCode("en") else {
+                        throw SpeechSynthesisError.unsupportedLanguage(
+                            "Caramel-2 speaks English only; the language is \(language.minimalIdentifier)."
+                        )
+                    }
+                }
+                self.voice = voices[0].id
+            }
+
+            let custom = request.options[custom: CaramelSpeechSynthesisModel.self]
+            tone = custom?.tone?.description.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !tone.contains(where: { $0 == "(" || $0 == ")" || $0.isNewline }) else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "A tone's description must not contain parentheses or line breaks."
+                )
+            }
+            seed = custom?.seed ?? Self.defaultSeed
+            if let steps = custom?.steps {
+                guard Self.stepRange.contains(steps) else {
+                    throw SpeechSynthesisError.unsupportedConfiguration(
+                        "The steps must be from \(Self.stepRange.lowerBound) through \(Self.stepRange.upperBound); "
+                            + "the value is \(steps)."
+                    )
+                }
+                self.steps = steps
+            } else {
+                self.steps = request.delivery == .whole ? Self.wholeSteps : Self.incrementalSteps
+            }
+
+            readsPauseTags = request.text.markup == .caramel
+            segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
+        }
+
+        /// Cuts a text into the segments of a ``SentenceSplitter``.
+        ///
+        /// A cut inside a pause tag, which the splitter makes only in a long run of characters with no whitespace,
+        /// moves to the end of the tag.
+        static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
+            var splitter = SentenceSplitter()
+            let found = splitter.add(text) + splitter.finish()
+            guard keepingPauseTags, found.count > 1 else { return found.map(\.text) }
+            let units = Array(text.utf16)
+            let tags = CaramelTokenizer.pauseTagRanges(in: units)
+            var starts = found.map(\.offset)
+            for index in starts.indices.dropFirst() {
+                if let tag = tags.first(where: { $0.lowerBound < starts[index] && starts[index] < $0.upperBound }) {
+                    starts[index] = tag.upperBound
+                }
+            }
+            var segments: [String] = []
+            for (index, start) in starts.enumerated() {
+                let end = index + 1 < starts.count ? max(starts[index + 1], start) : units.count
+                let segment = String(decoding: units[start ..< end], as: UTF16.self)
+                if segment.contains(where: { !$0.isWhitespace }) { segments.append(segment) }
+            }
+            return segments
+        }
+    }
+#endif
