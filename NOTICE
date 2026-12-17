@@ -40,7 +40,7 @@ only with the MLX package trait:
 Changes from the original: the code is rewritten in Swift for MLX Swift; the
 byte-pair encoder is new code that replaces the tokenizers package; a run
 makes one patch for each call; the noise of a run comes from a key of its own;
-the text is spoken one sentence in each run; and only one take without
+the text is spoken in runs of up to three sentences; and only one take without
 loudness mastering is ported, so the code that makes four takes, scores them,
 and masters the audio is not included.
 Each adapted file starts with a notice that states its source and its changes.

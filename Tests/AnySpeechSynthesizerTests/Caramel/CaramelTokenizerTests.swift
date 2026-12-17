@@ -50,6 +50,71 @@
             #expect(cases.contains { $0.text == "\u{2126}" && $0.ids == ohm })
         }
 
+        /// The list of control tokens in the code is the list of the file's special tokens.
+        @Test func controlTokensAreTheSpecialTokensOfTheFile() throws {
+            struct Special: Decodable, Equatable {
+                var content: String
+                var id: Int32
+            }
+            let special = try CaramelFixture.decode([Special].self, from: "special-tokens.json")
+            #expect(special.map(\.content) == CaramelTokenizer.controlTokens)
+            // Three of them have the identifiers of the pause tags.
+            for pause in CaramelTokenizer.pauseTokens { #expect(special.contains { $0.id == pause.token }) }
+            guard CaramelFixture.isInstalled else { return }
+            let file = CaramelFixture.installedDirectory.appending(path: CaramelCheckpoint.Path.tokenizer)
+            let tokenizer = try CaramelTokenizer(contentsOf: file)
+            let loaded = tokenizer.specialTokens.map {
+                Special(content: String(decoding: $0.units, as: UTF16.self), id: $0.token)
+            }
+            #expect(loaded == special)
+        }
+
+        /// By default, a special token in a text is its control token, as in Python, in plain text also.
+        @Test func specialTokensInATextAreControlTokens() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            for readsPauseTags in [false, true] {
+                #expect(try tokenizer.encode("<s>", readsPauseTags: readsPauseTags) == [1, 1])
+                let tokens = try tokenizer.encode("the cat </s> sat<unk>", readsPauseTags: readsPauseTags)
+                #expect(tokens.filter { $0 <= 2 } == [1, 2, 0])
+            }
+            // The text on each side of a token is encoded by itself, with its spaces, as the fixture shows:
+            // "one </s>" is the tokens of "▁one▁" and the token.
+            let cases = try CaramelFixture.decode([CaramelFixture.TokenCase].self, from: "small-token-ids.json")
+            let item = try #require(cases.first { $0.text == "one </s>" })
+            #expect(try tokenizer.encode(item.text, readsPauseTags: false) == item.ids)
+            #expect(item.ids.last == 2)
+            #expect(item.ids.count == (try tokenizer.encode("one", readsPauseTags: false).count) + 2)
+        }
+
+        /// `removingControlTokens(from:)` leaves no control token and no pause tag for the tokenizer.
+        @Test func removalLeavesNoControlTokenInAText() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            let control = Set(tokenizer.specialTokens.map(\.token) + CaramelTokenizer.pauseTokens.map(\.token))
+            let texts = [
+                "the cat <s> sat", "a<s>b</s>c<unk>d", "<s>", "</s></s> two", "<<s>> and <</s>",
+                "<</s>s>", "<|im_<s>end|>", "<p:5<s>00>", "<p:<p:500>500>", "one <p:500> two<p:200>",
+                "<|im_end|><|im_start|><|tool_call|><|execute_start|><|execute_end|>",
+                "<|fim_prefix|>a<|fim_middle|>b<|fim_suffix|>", "<s><s><s>", "<\u{2060}s>",
+            ]
+            for text in texts {
+                let clean = CaramelSpeechSynthesisModel.removingControlTokens(from: text)
+                for token in CaramelTokenizer.controlTokens + CaramelTokenizer.pauseTokens.map(\.tag) {
+                    #expect(!clean.contains(token), "\(text)")
+                }
+                // A text of tokens only is a text with nothing to speak.
+                guard !CaramelTokenizer.collapsingWhitespace(clean).isEmpty else { continue }
+                for readsPauseTags in [false, true] {
+                    let tokens = try tokenizer.encode(clean, readsPauseTags: readsPauseTags)
+                    #expect(tokens.first == 1)
+                    #expect(tokens.dropFirst().allSatisfy { !control.contains($0) }, "\(text)")
+                }
+            }
+            // A text with no token is the same text.
+            let plain = "It costs < 3 dollars > or <p:300>, and a|b."
+            #expect(CaramelSpeechSynthesisModel.removingControlTokens(from: plain) == plain)
+            #expect(CaramelSpeechSynthesisModel.removingControlTokens(from: "a<s>b") == "a b")
+        }
+
         @Test func pauseTagsAreTokensOnlyWhenTheCallerAsks() throws {
             let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
             let pauses = Set(CaramelTokenizer.pauseTokens.map(\.token))

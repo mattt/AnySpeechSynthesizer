@@ -202,7 +202,7 @@
             let item = try CaramelParity.item(name)
             var options = SynthesisOptions()
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
-                tone: .init(description: item.toneDescription),
+                tone: try #require(CaramelSpeechSynthesisModel.Tone(named: item.tone)),
                 seed: UInt64(item.seed),
                 steps: item.steps
             )
@@ -298,11 +298,7 @@
 
             /// The description that the model reads for the tone's name.
             var toneDescription: String {
-                let tones: [String: CaramelSpeechSynthesisModel.Tone] = [
-                    "normal": .normal, "thinking": .thinking, "happy": .happy, "excited": .excited,
-                    "serious": .serious, "shout": .shout,
-                ]
-                return tones[tone]?.description ?? ""
+                CaramelSpeechSynthesisModel.Tone(named: tone)?.description ?? ""
             }
         }
 

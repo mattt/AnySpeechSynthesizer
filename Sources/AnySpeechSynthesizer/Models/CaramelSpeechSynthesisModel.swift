@@ -4,7 +4,7 @@
 // It copies the descriptions of the six tones in `STYLES`, the default seed, and the default numbers of steps
 // of `stream` and `generate` in `caramel.py`.
 // This file was changed from the original:
-// the model type, its options, and the plan that cuts a text into sentences are new code in Swift.
+// the model type, its options, and the plan that cuts a text into runs of sentences are new code in Swift.
 // See the NOTICE file.
 
 #if MLX
@@ -35,6 +35,7 @@
     /// A voice is a stored prefix of the model, so the model cannot copy another voice.
     ///
     /// A tone is a description that the model reads before the text.
+    /// The model has the six tones of Cloudy's code and no other.
     /// Set one in the custom options:
     ///
     /// ```swift
@@ -45,14 +46,24 @@
     /// ## Text
     ///
     /// The model reads the text as it is written, so write numbers and abbreviations as words.
-    /// It makes more mistakes in a long text, so the model speaks one sentence at a time,
-    /// with the same cuts as a text that arrives in pieces.
-    /// Each sentence is a new run with the same seed. Intonation does not carry from one sentence to the next.
+    /// It makes more mistakes in a long text, so the model speaks a text in runs of up to three sentences,
+    /// as Cloudy's model card asks, and of no more than 300 characters.
+    /// A longer sentence has the same cuts as in a text that arrives in pieces.
+    /// Each run is new, with the same seed. Intonation does not carry from one run to the next.
+    /// A text that arrives in pieces is spoken one sentence in each run, so that no sentence waits for the next.
     ///
     /// With the markup ``SpeechText/Markup/caramel``,
     /// the tags `<p:200>`, `<p:500>`, and `<p:900>` ask for a short, a medium, or a long pause.
     /// The model treats a tag as a hint, and the length of the pause varies.
     /// In plain text, the model does not read these characters as tags.
+    ///
+    /// ## Control tokens
+    ///
+    /// The model's tokenizer finds eleven special tokens in a text, such as `<s>` and `<|im_end|>`,
+    /// and gives the model one control token for each, as Cloudy's code does. It does so in plain text also.
+    /// Three of them, `<|tool_call|>`, `<|execute_start|>`, and `<|execute_end|>`, are the tokens of the pause tags.
+    /// The model was not trained to speak these tokens, so a text that has them can change the speech.
+    /// For a text from a source that you do not control, call ``removingControlTokens(from:)`` first.
     ///
     /// The model has one speed and one pitch, so it ignores ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch``.
     ///
@@ -117,40 +128,55 @@
 
         /// A way of speaking, which the model reads as a description before the text.
         ///
-        /// The package defines the six tones of Cloudy's code.
-        /// Cloudy states results for those six only.
-        /// The model reads any English description, so you can write your own with ``init(description:)``.
-        public struct Tone: Sendable, Hashable {
+        /// The tones are the six of Cloudy's code, the only ones that Cloudy states results for.
+        /// The type has no other value, so a request cannot have a tone that the model was not made for.
+        public struct Tone: Sendable, Hashable, CaseIterable {
+            /// The name of the tone in Cloudy's code, such as "happy".
+            public let name: String
+
             /// The description that the model reads, or an empty string for the normal tone.
             public let description: String
 
-            /// Creates a tone from a description in English, such as "calm and quiet".
-            ///
-            /// A description with parentheses or line breaks is an error of the kind
-            /// ``SpeechSynthesisError/Kind/unsupportedConfiguration`` when the model makes an executor,
-            /// because the model reads the description in parentheses.
-            ///
-            /// - Parameter description: The description, or an empty string for the normal tone.
-            public init(description: String) {
+            private init(name: String, description: String) {
+                self.name = name
                 self.description = description
             }
 
+            /// Creates the tone with a name of Cloudy's code:
+            /// "normal", "thinking", "happy", "excited", "serious", or "shout".
+            ///
+            /// - Parameter name: The name of the tone.
+            /// - Returns: `nil` for another name.
+            public init?(named name: String) {
+                guard let tone = Self.allCases.first(where: { $0.name == name }) else { return nil }
+                self = tone
+            }
+
+            /// The six tones.
+            public static let allCases: [Tone] = [normal, thinking, happy, excited, serious, shout]
+
             /// The voice's own way of speaking, with no description.
-            public static let normal = Tone(description: "")
+            public static let normal = Tone(name: "normal", description: "")
             /// Thoughtful and warm, with little pauses.
             public static let thinking = Tone(
+                name: "thinking",
                 description: "thoughtful and warm, speaking clearly with little pauses"
             )
             /// Warm and cheerful.
-            public static let happy = Tone(description: "warm, smiling, cheerful tone")
+            public static let happy = Tone(name: "happy", description: "warm, smiling, cheerful tone")
             /// Joyful and animated.
             public static let excited = Tone(
+                name: "excited",
                 description: "joyful, warm and animated, speaking clearly at an easy pace"
             )
             /// Serious, lower, and slow.
-            public static let serious = Tone(description: "serious, lower pitched, slow and restrained")
+            public static let serious = Tone(
+                name: "serious",
+                description: "serious, lower pitched, slow and restrained"
+            )
             /// Shouting over a long distance.
             public static let shout = Tone(
+                name: "shout",
                 description: "shouting loudly, projecting the voice over a long distance"
             )
         }
@@ -172,7 +198,7 @@
             /// The default of `nil` is 697, the seed of Cloudy's code.
             public var seed: UInt64?
 
-            /// The number of sampling steps for each piece of audio, from 2 through 64.
+            /// The number of sampling steps for each patch of audio, from 2 through 64.
             ///
             /// More steps take more time.
             /// The default of `nil` is 7 for a stream or playback, and 16 for a file or one value.
@@ -185,7 +211,7 @@
             /// - Parameters:
             ///   - tone: The tone of the speech.
             ///   - seed: The seed of the noise.
-            ///   - steps: The number of sampling steps for each piece of audio.
+            ///   - steps: The number of sampling steps for each patch of audio.
             public init(tone: Tone? = nil, seed: UInt64? = nil, steps: Int? = nil) {
                 self.tone = tone
                 self.seed = seed
@@ -300,7 +326,7 @@
             Self.voices
         }
 
-        /// Makes an executor that speaks one text, one sentence at a time.
+        /// Makes an executor that speaks one text, in runs of up to three sentences.
         ///
         /// The method checks the request as the synthesizer does,
         /// so a direct call gets the same errors for an empty text, unsupported markup, and options out of range.
@@ -369,7 +395,7 @@
 
     /// What one executor speaks: the checked settings of a request, and its text in segments.
     struct CaramelPlan: Sendable, Equatable {
-        /// The texts of the runs, in order. Each is one sentence, or a part of a long one.
+        /// The texts of the runs, in order. Each is up to three sentences, or a part of a long one.
         var segments: [String]
         /// Whether the model reads pause tags in the segments.
         var readsPauseTags: Bool
@@ -415,12 +441,7 @@
             }
 
             let custom = request.options[custom: CaramelSpeechSynthesisModel.self]
-            tone = custom?.tone?.description.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !tone.contains(where: { $0 == "(" || $0 == ")" || $0.isNewline }) else {
-                throw SpeechSynthesisError.unsupportedConfiguration(
-                    "A tone's description must not contain parentheses or line breaks."
-                )
-            }
+            tone = custom?.tone?.description ?? ""
             seed = custom?.seed ?? Self.defaultSeed
             if let steps = custom?.steps {
                 guard Self.stepRange.contains(steps) else {
@@ -438,32 +459,82 @@
             segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
         }
 
-        /// Cuts a text into the segments of a ``SentenceSplitter``.
+        /// The most sentences of one run.
         ///
-        /// The splitter knows nothing of pause tags. It cuts a long run of characters with no whitespace
-        /// at a count of characters, which can be inside a tag, and it does not return a part with no letter
-        /// and no digit, such as the ">" that ends a tag. So with tags, this function takes only the places
-        /// of the segments from the splitter. A segment that starts inside a tag starts after the tag,
-        /// and a segment that ends inside a tag ends after it, so every tag is whole in one segment.
+        /// Cloudy's model card asks for one to three sentences in a text, because long text causes more mistakes.
+        static let maximumSentencesPerRun = 3
+
+        /// Cuts a text into the texts of the runs.
+        ///
+        /// A ``SentenceSplitter`` gives the sentences, and the parts of a sentence that is longer than its limit.
+        /// A run has up to ``maximumSentencesPerRun`` of them, one after the other,
+        /// while they have no more characters together than the splitter's limit for one.
+        /// So short sentences share a run, and the model reads them with the intonation of one text.
+        ///
+        /// The splitter knows nothing of pause tags and control tokens. It cuts a long run of characters
+        /// with no whitespace at a count of characters, which can be inside one, and it does not return a part
+        /// with no letter and no digit, such as the ">" that ends a tag. So this function takes only the places
+        /// of the parts from the splitter. A part that starts inside a tag or a token starts after it,
+        /// and a part that ends inside one ends after it, so each is whole in one run, as the tokenizer reads it.
         static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
             var splitter = SentenceSplitter()
             let found = splitter.add(text) + splitter.finish()
-            guard keepingPauseTags else { return found.map(\.text) }
             let units = Array(text.utf16)
-            let tags = CaramelTokenizer.pauseTagRanges(in: units)
-            guard !tags.isEmpty else { return found.map(\.text) }
-            /// The end of the tag that a place is inside, or the place.
-            func afterTag(_ place: Int) -> Int {
-                tags.first { $0.lowerBound < place && place < $0.upperBound }?.upperBound ?? place
+            let marks = CaramelTokenizer.markRanges(in: units, withPauseTags: keepingPauseTags)
+            /// The end of the tag or token that a place is inside, or the place.
+            func afterMark(_ place: Int) -> Int {
+                marks.first { $0.lowerBound < place && place < $0.upperBound }?.upperBound ?? place
             }
-            var segments: [String] = []
+            var parts: [String] = []
             for segment in found {
-                let start = afterTag(segment.offset)
-                let end = afterTag(segment.offset + segment.text.utf16.count)
+                guard !marks.isEmpty else {
+                    parts.append(segment.text)
+                    continue
+                }
+                let start = afterMark(segment.offset)
+                let end = afterMark(segment.offset + segment.text.utf16.count)
                 guard start < end else { continue }
-                segments.append(String(decoding: units[start ..< end], as: UTF16.self))
+                parts.append(String(decoding: units[start ..< end], as: UTF16.self))
             }
-            return segments
+
+            var runs: [String] = []
+            var count = 0
+            for part in parts {
+                if count > 0, count < maximumSentencesPerRun,
+                    runs[runs.count - 1].count + part.count <= SentenceSplitter.maximumLength
+                {
+                    runs[runs.count - 1] += part
+                    count += 1
+                } else {
+                    runs.append(part)
+                    count = 1
+                }
+            }
+            return runs
+        }
+    }
+
+    extension CaramelSpeechSynthesisModel {
+        /// Returns a text in which no characters are a control token of the model or a pause tag.
+        ///
+        /// Caramel-2's tokenizer finds eleven special tokens in a text, as Cloudy's code does:
+        /// `<unk>`, `<s>`, `</s>`, `<|im_end|>`, `<|im_start|>`, `<|tool_call|>`, `<|execute_start|>`,
+        /// `<|execute_end|>`, `<|fim_prefix|>`, `<|fim_middle|>`, and `<|fim_suffix|>`.
+        /// The model reads each as one control token and not as its characters, in plain text also.
+        /// Three of them are the tokens of the pause tags.
+        /// Use this function for a text from a source that you do not control,
+        /// such as a web page or the reply of a language model, when it must not give the model such a token.
+        ///
+        /// ```swift
+        /// let text = CaramelSpeechSynthesisModel.removingControlTokens(from: reply)
+        /// try await synthesizer.speak(SpeechText(text))
+        /// ```
+        ///
+        /// - Parameter text: The text.
+        /// - Returns: The text with a space in place of each control token
+        ///   and of each of `<p:200>`, `<p:500>`, and `<p:900>`.
+        public static func removingControlTokens(from text: String) -> String {
+            CaramelTokenizer.removingControlTokens(from: text)
         }
     }
 #endif

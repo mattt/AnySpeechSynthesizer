@@ -48,6 +48,24 @@ TOKEN_TEXTS = [
     # The Greek capital omega and the ohm sign are canonically equivalent, and they are different tokens.
     "\u03a9",
     "\u2126",
+    # The tokenizers package finds the file's special tokens in the text.
+    "Hello <s> world",
+    "a<s>b</s>c<unk>d",
+    "<s>",
+    "one </s>",
+    "</s></s> two",
+    "A token that is not one: <s >, < s>, <S>, and </ s>.",
+    "<<s>> and <</s>",
+]
+
+# Special tokens that only Caramel-2's file has. Three of them have the identifiers of the pause tags.
+CARAMEL_TOKEN_TEXTS = [
+    "Hello <|im_end|> world <|im_start|>user",
+    "a<|tool_call|>b<|execute_start|>c<|execute_end|>d",
+    "<|fim_prefix|><|fim_middle|><|fim_suffix|>",
+    "I did. <p:500> I did.<|execute_start|> I did.",
+    "A token that is not one: <|im_end|, |im_end|>, <|IM_END|>, and <|im end|>.",
+    "<|im_<s>end|> and <<|im_end|>|>",
 ]
 
 # The texts of the small tokenizer also have characters that its vocabulary lacks.
@@ -189,7 +207,12 @@ def command_fixtures(arguments) -> None:
     output.mkdir(parents=True, exist_ok=True)
 
     tokenizer = caramel.CaramelTokenizer(weights / "tokenizer.json")
-    write_json(output / "token-ids.json", [{"text": text, "ids": tokenizer.encode(text)} for text in TOKEN_TEXTS])
+    write_json(
+        output / "token-ids.json",
+        [{"text": text, "ids": tokenizer.encode(text)} for text in TOKEN_TEXTS + CARAMEL_TOKEN_TEXTS],
+    )
+    special = json.loads((weights / "tokenizer.json").read_text())["added_tokens"]
+    write_json(output / "special-tokens.json", [{"content": token["content"], "id": token["id"]} for token in special])
 
     small = small_tokenizer_json()
     (output / "small-tokenizer.json").write_text(small + "\n")

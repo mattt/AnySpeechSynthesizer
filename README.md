@@ -325,10 +325,14 @@ downloading them (2.4 GB) if needed.
 ```console
 $ swift run --traits MLX speak prepare --model caramel
 $ swift run --traits MLX speak "Hello, world." --model caramel
+$ swift run --traits MLX speak "I can't believe it." --model caramel --tone happy --seed 7 --steps 10
 $ swift run --traits MLX speak voices --model caramel
 $ swift run --traits MLX speak status --model caramel
 ```
 
+`--tone` takes one of `normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`;
+another name is an error.
+Only the caramel model reads `--tone`, `--seed`, and `--steps`; the system model ignores them.
 Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
@@ -449,8 +453,8 @@ options[custom: CaramelSpeechSynthesisModel.self] = .init(tone: .happy)
 try await synthesizer.speak("I can't believe you remembered.", options: options)
 ```
 
-`Tone(description:)` takes your own description in English.
-Cloudy states results for the six tones only.
+The model has no other tone, because Cloudy states results for these six only.
+`Tone(named:)` gives the tone with one of the six names, and `nil` for another name.
 The custom options also set the `seed` of the noise and the number of sampling `steps`.
 The same text, voice, tone, steps, and seed give the same speech on one machine.
 
@@ -458,8 +462,11 @@ The same text, voice, tone, steps, and seed give the same speech on one machine.
 
 The model reads text as it is written.
 Write numbers and abbreviations as words: in tests, it read "3.50 dollars" and "1998" wrong.
-It makes more mistakes in long text, so the model speaks one sentence in each run.
-Intonation doesn't carry across sentences.
+It makes more mistakes in long text,
+so the model speaks a text in runs of up to three sentences and no more than 300 characters,
+as Cloudy's model card asks.
+Intonation doesn't carry from one run to the next.
+A text that arrives in pieces is spoken one sentence in each run, so that no sentence waits for the next.
 
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.
@@ -468,6 +475,22 @@ The model treats a tag as a hint, not as a length in milliseconds.
 ```swift
 try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
 ```
+
+The model's tokenizer also finds eleven special tokens in a text, as Cloudy's code does:
+`<unk>`, `<s>`, `</s>`, `<|im_end|>`, `<|im_start|>`, `<|tool_call|>`, `<|execute_start|>`,
+`<|execute_end|>`, `<|fim_prefix|>`, `<|fim_middle|>`, and `<|fim_suffix|>`.
+Each becomes one control token for the model and not its characters, in plain text also.
+`<|tool_call|>`, `<|execute_start|>`, and `<|execute_end|>` are the tokens of the three pause tags.
+The model was not trained to speak these tokens, so a text that has them can change the speech.
+For text from a source that you don't control, such as a web page or the reply of a language model,
+remove them first:
+
+```swift
+let text = CaramelSpeechSynthesisModel.removingControlTokens(from: reply)
+try await synthesizer.speak(SpeechText(text))
+```
+
+The function puts a space in place of each special token and each pause tag.
 
 #### Streaming
 
@@ -636,7 +659,7 @@ Provide any credits in `attribution`.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
-  It makes one take of each sentence, without the loudness mastering of Cloudy's `generate`.
+  It makes one take of each run of sentences, without the loudness mastering of Cloudy's `generate`.
   The package's tests run it with MLX Swift 0.33.1 only.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

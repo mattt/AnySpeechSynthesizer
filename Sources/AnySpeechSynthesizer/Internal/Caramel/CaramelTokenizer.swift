@@ -5,7 +5,6 @@
 // This file was changed from the original:
 // the code is rewritten in Swift; the byte-pair encoder is new code that replaces the `tokenizers` package,
 // for a `tokenizer.json` file with the settings of Caramel-2's file;
-// the encoder does not look for the file's special tokens in the text;
 // and the pause tags are read only when the caller asks for them.
 // See the NOTICE file.
 
@@ -17,9 +16,10 @@
     /// The tokenizer reads a `tokenizer.json` file of Hugging Face's `tokenizers` package
     /// with the settings of Caramel-2's file: a byte-pair model with byte fallback,
     /// a normalizer that puts "▁" before the text and in place of each space, and no pre-tokenizer.
-    /// The encoder gives the identifiers that `tokenizers` gives for text without the file's special tokens.
-    /// It does not look for special tokens, such as `<s>`, in the text: it encodes their characters as text,
-    /// so that a text cannot give the model a control token.
+    /// The encoder gives the identifiers that `tokenizers` gives.
+    /// Like `tokenizers`, it finds the file's special tokens, such as `<s>`, in the text,
+    /// and gives each its own identifier, so a text can give the model a control token.
+    /// ``removingControlTokens(from:)`` takes them out of a text.
     struct CaramelTokenizer: Sendable {
         /// The token that starts every text.
         static let beginningOfText: Int32 = 1
@@ -29,6 +29,18 @@
         static let pauseTokens: [(tag: String, token: Int32)] = [
             ("<p:200>", 73442), ("<p:500>", 73443), ("<p:900>", 73444),
         ]
+
+        /// The special tokens of Caramel-2's `tokenizer.json`, which the encoder finds in a text.
+        ///
+        /// The list is here so that ``removingControlTokens(from:)`` needs no file.
+        /// `<|tool_call|>`, `<|execute_start|>`, and `<|execute_end|>` have the identifiers of the three pause tags.
+        static let controlTokens = [
+            "<unk>", "<s>", "</s>", "<|im_end|>", "<|im_start|>", "<|tool_call|>", "<|execute_start|>",
+            "<|execute_end|>", "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+        ]
+
+        /// The special tokens of the file, as UTF-16 code units, with their identifiers.
+        let specialTokens: [(units: [UInt16], token: Int32)]
 
         private struct Pair: Hashable {
             var left: Int32
@@ -71,6 +83,16 @@
 
             struct PreTokenizer: Decodable {}
 
+            struct AddedToken: Decodable {
+                var id: Int32
+                var content: String
+                var single_word: Bool?
+                var lstrip: Bool?
+                var rstrip: Bool?
+                var normalized: Bool?
+            }
+
+            var added_tokens: [AddedToken]?
             var model: Model
             var normalizer: Normalizer?
             var pre_tokenizer: PreTokenizer?
@@ -104,6 +126,20 @@
                     "The tokenizer file does not have the settings of Caramel-2's tokenizer."
                 )
             }
+            // The encoder finds a special token where its characters are, as `tokenizers` does for a token
+            // that is not normalized, is not a single word, and takes no whitespace from its sides.
+            let added = file.added_tokens ?? []
+            guard
+                added.allSatisfy({ token in
+                    token.single_word != true && token.lstrip != true && token.rstrip != true
+                        && token.normalized != true && !token.content.isEmpty
+                })
+            else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The tokenizer file has special tokens with settings that Caramel-2's file does not have."
+                )
+            }
+            specialTokens = added.map { (Array($0.content.utf16), $0.id) }
             // The vocabulary and the merges are read with their keys as UTF-8 bytes.
             // `JSONDecoder` gives a dictionary of Swift strings, which joins canonically equivalent keys.
             // Foundation's own dictionary compares its string keys by their code units.
@@ -180,6 +216,7 @@
         /// Returns the tokens of a text: the token that starts a text, and then the text's own.
         ///
         /// The text is trimmed, and each run of whitespace becomes one space, as in `caramel.py`.
+        /// The file's special tokens in the text are tokens, as in `tokenizers`.
         ///
         /// - Parameters:
         ///   - text: The text to speak.
@@ -193,15 +230,16 @@
                 throw SpeechSynthesisError.invalidText("The text is empty.")
             }
             var tokens = [Self.beginningOfText]
+            let units = Array(text.utf16)
             guard readsPauseTags else {
-                tokens += encodeWord(text)
+                tokens += encodeChunk(units)
                 return tokens
             }
-            let units = Array(text.utf16)
             var start = 0
             func addText(to end: Int) {
+                // `caramel.py` trims each part of the text between two tags.
                 let chunk = Self.collapsingWhitespace(String(decoding: units[start ..< end], as: UTF16.self))
-                if !chunk.isEmpty { tokens += encodeWord(chunk) }
+                if !chunk.isEmpty { tokens += encodeChunk(Array(chunk.utf16)) }
             }
             for range in Self.pauseTagRanges(in: units) {
                 addText(to: range.lowerBound)
@@ -213,21 +251,73 @@
             return tokens
         }
 
-        /// The ranges of the pause tags in a text, in UTF-16 code units, in order.
-        static func pauseTagRanges(in units: [UInt16]) -> [Range<Int>] {
-            // Every tag is "<p:", three digits, and ">", so no tag overlaps another.
-            let tags = pauseTokens.map { Array($0.tag.utf16) }
-            var ranges: [Range<Int>] = []
-            var index = 0
-            while index < units.count {
-                if units[index] == 0x3C, let tag = tags.first(where: { units[index...].starts(with: $0) }) {
-                    ranges.append(index ..< index + tag.count)
-                    index += tag.count
+        /// Encodes a text with no pause tags: the file's special tokens, and the text between them.
+        ///
+        /// As in `tokenizers`, the text on each side of a special token is a text of its own for the normalizer,
+        /// with its spaces: "one <s> two" is "▁one▁", the token, and "▁▁two".
+        private func encodeChunk(_ units: [UInt16]) -> [Int32] {
+            var tokens: [Int32] = []
+            var start = 0
+            func addText(to end: Int) {
+                if start < end { tokens += encodeWord(String(decoding: units[start ..< end], as: UTF16.self)) }
+            }
+            for match in Self.ranges(of: specialTokens.map(\.units), in: units) {
+                addText(to: match.range.lowerBound)
+                tokens.append(specialTokens[match.index].token)
+                start = match.range.upperBound
+            }
+            addText(to: units.count)
+            return tokens
+        }
+
+        /// The places of some strings in a text, in order, with the index of the string at each place.
+        ///
+        /// The search is that of `tokenizers`: the first place from the left, the longest string at that place,
+        /// and no place inside another.
+        static func ranges(of strings: [[UInt16]], in units: [UInt16]) -> [(range: Range<Int>, index: Int)] {
+            var found: [(range: Range<Int>, index: Int)] = []
+            var position = 0
+            while position < units.count {
+                var best: Int?
+                for (index, string) in strings.enumerated()
+                where string.count > (best.map { strings[$0].count } ?? 0) && units[position...].starts(with: string) {
+                    best = index
+                }
+                if let best {
+                    found.append((position ..< position + strings[best].count, best))
+                    position += strings[best].count
                 } else {
-                    index += 1
+                    position += 1
                 }
             }
-            return ranges
+            return found
+        }
+
+        /// The ranges of the pause tags in a text, in UTF-16 code units, in order.
+        static func pauseTagRanges(in units: [UInt16]) -> [Range<Int>] {
+            ranges(of: pauseTokens.map { Array($0.tag.utf16) }, in: units).map(\.range)
+        }
+
+        /// The ranges of the pause tags, when the model reads them, and of the control tokens, in order.
+        static func markRanges(in units: [UInt16], withPauseTags: Bool) -> [Range<Int>] {
+            let strings = (controlTokens + (withPauseTags ? pauseTokens.map(\.tag) : [])).map { Array($0.utf16) }
+            return ranges(of: strings, in: units).map(\.range)
+        }
+
+        /// Returns a text with a space in place of each control token and each pause tag.
+        ///
+        /// No token has a space, so the result has no token that the removal made from two parts.
+        static func removingControlTokens(from text: String) -> String {
+            let units = Array(text.utf16)
+            var result: [UInt16] = []
+            var start = 0
+            for range in markRanges(in: units, withPauseTags: true) {
+                result += units[start ..< range.lowerBound]
+                result.append(0x20)
+                start = range.upperBound
+            }
+            result += units[start...]
+            return String(decoding: result, as: UTF16.self)
         }
 
         /// Trims a text, and replaces each run of whitespace with one space.

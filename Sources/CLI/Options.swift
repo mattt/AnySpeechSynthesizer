@@ -29,3 +29,49 @@ struct ModelOptions: ParsableArguments {
         }
     }
 }
+
+#if MLX
+    /// Options of the caramel model. Another model does not read them.
+    struct CaramelOptions: ParsableArguments {
+        @Option(
+            help: ArgumentHelp(
+                "The tone of the caramel model: \(CaramelOptions.toneNames.joined(separator: ", ")).",
+                valueName: "name"
+            )
+        )
+        var tone: String?
+
+        @Option(help: "The seed of the caramel model's noise. The default is 697.")
+        var seed: UInt64?
+
+        @Option(
+            help: ArgumentHelp(
+                """
+                The sampling steps of the caramel model for each patch of audio, from 2 through 64. \
+                The default is 7 for playback and 16 for a file.
+                """
+            )
+        )
+        var steps: Int?
+
+        static var toneNames: [String] { CaramelSpeechSynthesisModel.Tone.allCases.map(\.name) }
+
+        func validate() throws {
+            if let tone, CaramelSpeechSynthesisModel.Tone(named: tone) == nil {
+                throw ValidationError(
+                    "The tone \"\(tone)\" is unknown. The tones are \(Self.toneNames.joined(separator: ", "))."
+                )
+            }
+        }
+
+        /// Sets the options of the caramel model. A model reads only its own custom options.
+        func apply(to options: inout SynthesisOptions) {
+            guard tone != nil || seed != nil || steps != nil else { return }
+            options[custom: CaramelSpeechSynthesisModel.self] = .init(
+                tone: tone.flatMap { CaramelSpeechSynthesisModel.Tone(named: $0) },
+                seed: seed,
+                steps: steps
+            )
+        }
+    }
+#endif

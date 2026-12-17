@@ -9,7 +9,8 @@
     /// Tests of the executor with a small random model, which compute on the GPU and download nothing.
     extension CaramelGPUTests {
         @Suite struct CaramelExecutorTests {
-            static let text = "The cat sat. The hat sat. That mat."
+            /// Seven sentences, which are three runs.
+            static let text = "The cat sat. The hat sat. That mat. The cat sat on the mat. That hat. The mat. The cat."
 
             /// A plan with two sampling steps, so that the small model's runs are short.
             private func plan(_ text: String = text) throws -> CaramelPlan {
@@ -63,9 +64,14 @@
                 let difference = CaramelRuntime.relativeDifference(Array(pieces.joined()), direct)
                 #expect(difference <= 1e-3)
                 // The measure does see an exchange of two pieces.
+                // The two pieces are of one length and of different samples.
+                let index = try #require(
+                    pieces.indices.dropLast().first { index in
+                        CaramelRuntime.relativeDifference(pieces[index], pieces[index + 1]) > 0.2
+                    }
+                )
                 var exchanged = pieces
-                exchanged.swapAt(1, 2)
-                #expect(exchanged[1].count == exchanged[2].count)
+                exchanged.swapAt(index, index + 1)
                 #expect(CaramelRuntime.relativeDifference(Array(exchanged.joined()), direct) > 0.1)
             }
 

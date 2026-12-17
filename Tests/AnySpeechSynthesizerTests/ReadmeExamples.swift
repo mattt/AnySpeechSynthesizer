@@ -173,4 +173,9 @@ private func readmeCustomModel() {
     private func readmeCaramelPauses(synthesizer: SpeechSynthesizer) async throws {
         try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
     }
+
+    private func readmeCaramelControlTokens(synthesizer: SpeechSynthesizer, reply: String) async throws {
+        let text = CaramelSpeechSynthesisModel.removingControlTokens(from: reply)
+        try await synthesizer.speak(SpeechText(text))
+    }
 #endif

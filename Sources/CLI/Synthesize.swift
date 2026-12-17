@@ -8,7 +8,9 @@ struct Synthesize: CancellableCommand {
         discussion: """
             Without a text argument, the command reads the text from standard input. \
             The extension of the output file selects its type: wav is 16-bit, caf is exact Float32, and m4a is AAC. \
-            The file has the model's own sample rate unless --sample-rate names another.
+            The file has the model's own sample rate unless --sample-rate names another. \
+            A model ignores an option that it does not have: the caramel model has one speed and one pitch, \
+            and only the caramel model reads --tone, --seed, and --steps.
             """
     )
 
@@ -44,19 +46,26 @@ struct Synthesize: CancellableCommand {
 
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
+    #if MLX
+        @OptionGroup(title: "Caramel Options") var caramel: CaramelOptions
+    #endif
+
     @concurrent func execute() async throws {
         var string = text.joined(separator: " ")
         if text.isEmpty {
             string = String(decoding: try await StandardInput.readToEnd(), as: UTF8.self)
         }
         let speech = SpeechText(string, markup: ssml ? .ssml : .plain)
-        let options = SynthesisOptions(
+        var options = SynthesisOptions(
             rate: rate,
             pitch: pitch,
             volume: volume,
             language: language.map { Locale.Language(identifier: $0) },
             sampleRate: sampleRate
         )
+        #if MLX
+            caramel.apply(to: &options)
+        #endif
         let voice = voice.map { SpeechSynthesizer.Voice(id: $0) }
         let synthesizer = model.synthesizer()
         if let output {

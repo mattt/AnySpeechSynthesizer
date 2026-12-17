@@ -109,25 +109,87 @@
             for steps in [2, 64] {
                 #expect(try plan(SpeechText("Hello."), options: options(.init(steps: steps))).steps == steps)
             }
-            for description in ["calm (very)", "calm\nquiet"] {
-                await expectError(.unsupportedConfiguration) {
-                    _ = try plan(SpeechText("Hello."), options: options(.init(tone: .init(description: description))))
-                }
-            }
             #expect(
-                try plan(SpeechText("Hello."), options: options(.init(tone: .init(description: " calm and quiet "))))
-                    .tone == "calm and quiet"
+                try plan(SpeechText("Hello."), options: options(.init(tone: .serious))).tone
+                    == "serious, lower pitched, slow and restrained"
             )
         }
 
-        /// The model makes one run for each sentence.
-        @Test func planCutsATextIntoSentences() throws {
+        /// The model has the six tones of Cloudy's code and no other.
+        @Test func toneHasOnlyTheSixNamesOfPython() throws {
+            typealias Tone = CaramelSpeechSynthesisModel.Tone
+            #expect(Tone.allCases.map(\.name) == ["normal", "thinking", "happy", "excited", "serious", "shout"])
+            #expect(Tone.allCases == [.normal, .thinking, .happy, .excited, .serious, .shout])
+            for tone in Tone.allCases { #expect(Tone(named: tone.name) == tone) }
+            for name in ["", "calm", "Happy", "happy ", "warm, smiling, cheerful tone", "shout)(", "normal\n"] {
+                #expect(Tone(named: name) == nil, "\(name)")
+            }
+        }
+
+        /// A run with the longest tone still has to fit the model.
+        @Test func longestToneCountsInTheLengthOfARun() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            let text = "The cat sat."
+            let plain = try tokenizer.encode(text, readsPauseTags: false).count
+            for tone in CaramelSpeechSynthesisModel.Tone.allCases where tone != .normal {
+                let count = try tokenizer.encode("(\(tone.description))\(text)", readsPauseTags: false).count
+                #expect(count > plain)
+                // The limit is for the tokens of the tone and the text together.
+                #expect(throws: SpeechSynthesisError.self) {
+                    try CaramelAcousticModel.plan(tokenCount: count, voiceLength: 61, maximumLength: 61 + count)
+                }
+                _ = try CaramelAcousticModel.plan(tokenCount: count, voiceLength: 61, maximumLength: 62 + count)
+            }
+        }
+
+        /// Short sentences share a run, up to three of them, as Cloudy's model card asks.
+        @Test func planGroupsUpToThreeSentencesInARun() throws {
             let text = "Hey, I'm Caramel. This is actually my voice! Is it?"
-            let segments = try plan(SpeechText(text)).segments
-            #expect(segments.count == 3)
-            #expect(segments.joined() == text)
-            #expect(segments[0].hasPrefix("Hey"))
-            #expect(segments[2].hasPrefix("Is it?"))
+            #expect(try plan(SpeechText(text)).segments == [text])
+
+            let seven = (1 ... 7).map { "Sentence number \($0) is here. " }
+            let runs = try plan(SpeechText(seven.joined())).segments
+            #expect(runs == [seven[0 ..< 3].joined(), seven[3 ..< 6].joined(), seven[6]])
+            #expect(CaramelPlan.maximumSentencesPerRun == 3)
+        }
+
+        /// A run has no more characters than the splitter's limit for one sentence.
+        @Test func planKeepsTheLengthLimitOfARun() throws {
+            let limit = SentenceSplitter.maximumLength
+            func sentence(_ count: Int, _ letter: Character) -> String {
+                "A" + String(repeating: letter, count: count - 3) + ". "
+            }
+            // Two sentences that fill the limit exactly share a run. One more character makes two runs.
+            let (first, second) = (sentence(150, "b"), sentence(150, "c"))
+            #expect(CaramelPlan.segments(of: first + second, keepingPauseTags: false) == [first + second])
+            let longer = sentence(151, "c")
+            #expect(CaramelPlan.segments(of: first + longer, keepingPauseTags: false) == [first, longer])
+            // A sentence at the limit is alone, and the short sentences after it share the next run.
+            let long = sentence(limit, "d")
+            let short = ["One is here. ", "Two is here. ", "Three is here. ", "Four is here."]
+            let runs = CaramelPlan.segments(of: long + short.joined(), keepingPauseTags: false)
+            #expect(runs == [long, short[0 ..< 3].joined(), short[3]])
+            #expect(runs.allSatisfy { $0.count <= limit })
+            // The parts of a sentence that is longer than the limit are whole parts of the runs, in order.
+            let words = String(repeating: "word ", count: 150) + "end. Then this. And this."
+            let cut = CaramelPlan.segments(of: words, keepingPauseTags: false)
+            #expect(cut.joined() == words)
+            #expect(cut.count == 3)
+            #expect(cut.allSatisfy { $0.count <= limit })
+        }
+
+        /// A cut of a long run of characters does not divide a control token, in plain text also.
+        @Test func planKeepsControlTokensWhole() throws {
+            for token in CaramelTokenizer.controlTokens {
+                for count in 290 ... 301 {
+                    let text = String(repeating: "a", count: count) + token + "b"
+                    for keeping in [false, true] {
+                        let runs = CaramelPlan.segments(of: text, keepingPauseTags: keeping)
+                        #expect(runs.joined() == text)
+                        #expect(runs.count { $0.contains(token) } == 1, "\(count) \(token)")
+                    }
+                }
+            }
         }
 
         /// A pause tag stays whole, and it stays in the text only with the model's markup.
