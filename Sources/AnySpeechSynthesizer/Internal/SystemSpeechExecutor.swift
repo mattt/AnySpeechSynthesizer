@@ -20,6 +20,8 @@ import Synchronization
 ///
 /// - The callback runs on the main thread, as the buffer callback does.
 /// - A marker's `textRange` is in UTF-16 code units of the utterance's string. For SSML, that is the SSML source.
+///   For a string with a combining mark, the range counted the composed character,
+///   so the model gives the system a composed string. See ``NormalizedText``.
 /// - A marker's `byteSampleOffset` counts bytes of audio from the start of the current part,
 ///   and a new part starts after each buffer with no frames.
 /// - A marker can arrive before the buffer that has its audio, or just after it.
@@ -41,12 +43,19 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     /// and not the executor, so the executor's release also releases the synthesizer.
     let queue = SystemSpeechQueue()
 
+    /// The utterance's text, to convert the ranges of the markers to the request's text.
+    private let text: NormalizedText?
+
     /// Creates an executor.
     ///
-    /// - Parameter utterance: The utterance to speak.
-    ///   With `nil`, the executor starts no synthesizer, and a test gives audio to the ``queue``.
-    init(utterance: AVSpeechUtterance?) {
+    /// - Parameters:
+    ///   - utterance: The utterance to speak.
+    ///     With `nil`, the executor starts no synthesizer, and a test gives audio to the ``queue``.
+    ///   - text: The utterance's text with the places of its characters in the request's text,
+    ///     or `nil` when the two are the same.
+    init(utterance: AVSpeechUtterance?, text: NormalizedText? = nil) {
         state = Mutex(State(utterance: utterance))
+        self.text = text
     }
 
     /// Whether the executor holds a synthesizer, which it does from the first call until the end.
@@ -98,7 +107,9 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     }
 
     func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
-        queue.takeMarkers()
+        let markers = queue.takeMarkers()
+        guard let text else { return markers }
+        return markers.map { SpeechSynthesisWordMarker(textRange: text.originalRange(of: $0.textRange), time: $0.time) }
     }
 
     /// Releases the synthesizer, which stops the system's callbacks.

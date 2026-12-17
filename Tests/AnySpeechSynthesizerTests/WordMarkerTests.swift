@@ -167,6 +167,32 @@ struct WordMarkerTests {
         #expect(audio.wordMarkers == [Marker(textRange: 0 ..< 3, framePosition: 1_999)])
     }
 
+    @Test func aRangeInComposedTextBecomesARangeInTheOriginalText() {
+        // "Cafe" with a combining accent, an emoji, a Hangul syllable in three jamo, and a word.
+        let original = "Cafe\u{301} \u{1F600}\u{1112}\u{1161}\u{11AB} one"
+        let text = NormalizedText(original)
+        #expect(text.string.utf16.elementsEqual("Caf\u{E9} \u{1F600}\u{D55C} one".utf16))
+        func word(_ range: Range<Int>) -> String? {
+            Marker(textRange: text.originalRange(of: range), framePosition: 0).range(in: original)
+                .map { String(original[$0]) }
+        }
+        #expect(text.originalRange(of: 0 ..< 4) == 0 ..< 5)
+        #expect(word(0 ..< 4) == "Cafe\u{301}")
+        #expect(word(5 ..< 7) == "\u{1F600}")
+        #expect(word(7 ..< 8) == "\u{1112}\u{1161}\u{11AB}")
+        #expect(word(9 ..< 12) == "one")
+        #expect(word(5 ..< 12) == "\u{1F600}\u{1112}\u{1161}\u{11AB} one")
+        // A range inside a character grows to the character. An empty range stays empty.
+        #expect(text.originalRange(of: 6 ..< 7) == 6 ..< 8)
+        #expect(text.originalRange(of: 9 ..< 9) == 12 ..< 12)
+        #expect(text.originalRange(of: 12 ..< 40) == 15 ..< 15)
+
+        // A text that is composed already keeps its ranges.
+        let composed = NormalizedText("Caf\u{E9} one")
+        #expect(composed.string == "Caf\u{E9} one")
+        #expect(composed.originalRange(of: 5 ..< 8) == 5 ..< 8)
+    }
+
     @Test func aMarkersRangeIsInUTF16CodeUnits() {
         let text = "Caf\u{E9} \u{1F600} one"
         // The emoji is two code units, so "one" starts at offset 8.

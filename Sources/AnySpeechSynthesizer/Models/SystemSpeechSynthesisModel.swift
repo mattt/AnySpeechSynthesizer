@@ -156,11 +156,18 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
         guard systemVoiceCount > 0 else {
             throw SpeechSynthesisError.unavailableModel("The system has no voice installed.")
         }
-        return SystemSpeechExecutor(utterance: try Self.utterance(for: request))
+        // The utterance has the composed text, and the executor converts the ranges of the markers.
+        let text = NormalizedText(request.text.string)
+        return SystemSpeechExecutor(utterance: try Self.utterance(for: request, string: text.string), text: text)
     }
 
     /// Makes the utterance for a request, with its voice and its settings.
-    static func utterance(for request: SpeechSynthesisRequest) throws -> AVSpeechUtterance {
+    ///
+    /// - Parameters:
+    ///   - request: The request.
+    ///   - string: The string for the utterance, or `nil` for the request's text in Normalization Form C.
+    static func utterance(for request: SpeechSynthesisRequest, string: String? = nil) throws -> AVSpeechUtterance {
+        let string = string ?? NormalizedText(request.text.string).string
         let options = request.options
         let custom = options[custom: SystemSpeechSynthesisModel.self]
         if let rate = custom?.rate {
@@ -190,12 +197,12 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
                     "The system model ignores the rate and the pitch for SSML. Use the prosody element."
                 )
             }
-            guard let parsed = AVSpeechUtterance(ssmlRepresentation: request.text.string) else {
+            guard let parsed = AVSpeechUtterance(ssmlRepresentation: string) else {
                 throw SpeechSynthesisError.invalidText("The system cannot read the text as SSML.")
             }
             utterance = parsed
         case .plain:
-            utterance = AVSpeechUtterance(string: request.text.string)
+            utterance = AVSpeechUtterance(string: string)
         default:
             throw SpeechSynthesisError.unsupportedMarkup(
                 "The system model does not accept \(request.text.markup.rawValue) markup. It accepts: plain, ssml."

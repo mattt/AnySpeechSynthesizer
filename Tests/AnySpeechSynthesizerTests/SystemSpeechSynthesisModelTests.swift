@@ -332,6 +332,49 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
+    /// A voice for the tests of English words. Another language's voice can speak an English text
+    /// with other words: Kyoko gave two markers for "One two three."
+    func englishVoice() async throws -> SpeechSynthesizer.Voice {
+        let voices = try await ordinaryVoices().filter { $0.supports(Locale.Language(identifier: "en")) }
+        return try #require(voices.first { $0.id.contains("Samantha") } ?? voices.first)
+    }
+
+    @Test(arguments: ["Cafe\u{301} one two.", "Caf\u{E9} one two.", "Cafe\u{301}\u{1F600} one two. Cafe\u{301}."])
+    func markersNameTheWordsOfATextWithACombiningMark(text: String) async throws {
+        let voice = try await englishVoice()
+        // The ranges are in the text as the caller wrote it, for both spellings of the accent.
+        let plain = try await synthesizer.synthesize(text, voice: voice)
+        let found = try words(of: plain, in: text)
+        #expect(!found.contains("?"), "\(found)")
+        #expect(found.first?.hasPrefix("Caf\u{E9}") == true, "\(found)")
+        #expect(found.filter { $0 == "one" || $0 == "two" } == ["one", "two"], "\(found)")
+        if text.hasSuffix("\u{301}.") { #expect(found.last == "Caf\u{E9}", "\(found)") }
+
+        // The same holds for SSML, where the ranges are in the source,
+        let source = "<speak>\(text)</speak>"
+        let ssml = try await synthesizer.synthesize(.ssml(source), voice: voice)
+        #expect(try words(of: ssml, in: source) == found)
+
+        // and for a text in pieces whose accent arrives alone, at another sample rate.
+        let parts = text.unicodeScalars.split(separator: "\u{301}", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return }
+        let stream = AsyncStream<String> { continuation in
+            continuation.yield(String(String.UnicodeScalarView(parts[0])))
+            continuation.yield("\u{301}" + String(String.UnicodeScalarView(parts[1])))
+            continuation.finish()
+        }
+        let pieces = try await TestAudio.collect(
+            synthesizer.streamSynthesis(of: stream, voice: voice, options: SynthesisOptions(sampleRate: 48_000))
+        )
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        let whole = SynthesizedAudio(
+            samples: try #require(pieces.first?.samples),
+            framePosition: 0,
+            wordMarkers: markers
+        )
+        #expect(try words(of: whole, in: text) == found)
+    }
+
     /// The words that the markers of a speech name in its text, without punctuation.
     func words(of audio: SynthesizedAudio, in text: String) throws -> [String] {
         try #require(audio.wordMarkers).map { marker in
@@ -342,7 +385,7 @@ struct SystemSpeechSynthesisModelTests {
 
     @Test func aKnownTextHasAMarkerForEachWord() async throws {
         let text = "One two three."
-        let audio = try await synthesizer.synthesize(text)
+        let audio = try await synthesizer.synthesize(text, voice: try await englishVoice())
         let markers = try #require(audio.wordMarkers)
         #expect(try words(of: audio, in: text) == ["One", "two", "three"])
         let positions = markers.map(\.framePosition)
@@ -363,8 +406,13 @@ struct SystemSpeechSynthesisModelTests {
 
     @Test func markersKeepTheirTimesAtAnotherSampleRate() async throws {
         let text = "One two three."
-        let native = try await synthesizer.synthesize(text)
-        let resampled = try await synthesizer.synthesize(text, options: SynthesisOptions(sampleRate: 48_000))
+        let voice = try await englishVoice()
+        let native = try await synthesizer.synthesize(text, voice: voice)
+        let resampled = try await synthesizer.synthesize(
+            text,
+            voice: voice,
+            options: SynthesisOptions(sampleRate: 48_000)
+        )
         let nativeSeconds = try #require(native.wordMarkers).map {
             Double($0.framePosition) / native.samples.sampleRate
         }
@@ -379,7 +427,8 @@ struct SystemSpeechSynthesisModelTests {
 
     @Test func aStreamHasEachMarkerOnceInItsPiece() async throws {
         let text = String(repeating: "One two three four five six seven eight nine ten. ", count: 6)
-        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        let voice = try await englishVoice()
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text, voice: voice))
         #expect(pieces.count > 1)
         #expect(pieces.allSatisfy { $0.wordMarkers != nil })
         let markers = pieces.flatMap { $0.wordMarkers ?? [] }
@@ -442,7 +491,8 @@ struct SystemSpeechSynthesisModelTests {
             for part in parts { continuation.yield(part) }
             continuation.finish()
         }
-        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        let voice = try await englishVoice()
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text, voice: voice))
         let sampleRate = try #require(pieces.first?.samples.sampleRate)
         #expect(pieces.allSatisfy { $0.samples.sampleRate == sampleRate })
         var samples = try #require(pieces.first?.samples)
@@ -464,8 +514,8 @@ struct SystemSpeechSynthesisModelTests {
         #expect(positions.last.map { $0 < position } == true)
 
         // The speech is the two sentences, one after the other.
-        let first = try await synthesizer.synthesize("One two three. ")
-        let second = try await synthesizer.synthesize("Four five six.")
+        let first = try await synthesizer.synthesize("One two three. ", voice: voice)
+        let second = try await synthesizer.synthesize("Four five six.", voice: voice)
         #expect(samples.frameCount == first.samples.frameCount + second.samples.frameCount)
         // The fourth word is where it is in the second sentence alone, after the first sentence.
         let alone = try #require(second.wordMarkers?.first?.framePosition)
