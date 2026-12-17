@@ -18,6 +18,13 @@
             #expect(index.revision == CaramelCheckpoint.caramel2.revision)
             #expect(!index.cases.isEmpty)
             let directory = try #require(CaramelParity.directory)
+            #expect(!index.take_cases.isEmpty)
+            for item in index.take_cases {
+                #expect(item.patch_counts.count == 4 && item.terms.count == 4 && item.stopped.count == 4)
+                #expect(
+                    FileManager.default.fileExists(atPath: directory.appending(path: "\(item.name).safetensors").path)
+                )
+            }
             for item in index.cases {
                 #expect(!item.ids.isEmpty && item.patchCount > 0 && item.sampleCount > 0)
                 #expect(
@@ -202,7 +209,7 @@
             let item = try CaramelParity.item(name)
             var options = SynthesisOptions()
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
-                tone: try #require(CaramelSpeechSynthesisModel.Tone(named: item.tone)),
+                tone: CaramelSpeechSynthesisModel.Tone(named: item.tone),
                 seed: UInt64(item.seed),
                 steps: item.steps
             )
@@ -254,6 +261,167 @@
         }
     }
 
+    /// Compares the takes, the choice among them, and the mastering with `generate` of the Python code.
+    @Suite(.enabled(if: CaramelParity.isEnabled), .serialized)
+    struct CaramelParityTakeTests {
+        /// The scores, from Python's patches: the port's vocoder and the port's measures give Python's terms and choice.
+        @Test(arguments: CaramelParity.takeCaseNames)
+        @CaramelDevice func scoresOfPythonsTakesAreEqual(name: String) async throws {
+            let (runtime, item, tensors) = try await CaramelParity.loadTakes(name)
+            var takes: [CaramelTakeSelector.Take] = []
+            for index in 0 ..< 4 {
+                let frames = try CaramelParity.tensor("take.\(index).patches", in: tensors)
+                var none: CaramelVocoder.StreamState?
+                let samples = runtime.vocoder.decode(frames, state: &none)
+                let reference = try CaramelParity.tensor("take.\(index).audio", in: tensors).asArray(Float.self)
+                #expect(CaramelParity.maximumDifference(samples, reference) <= CaramelParity.Tolerance.vocoder)
+                #expect(frames.dim(1) == item.patch_counts[index] * runtime.configuration.patchSize)
+                takes.append(
+                    CaramelTakeSelector.Take(
+                        latents: frames.asArray(Float.self),
+                        featureSize: runtime.configuration.featureSize,
+                        samples: samples,
+                        stopped: item.stopped[index]
+                    )
+                )
+            }
+            let voice = try #require(runtime.voices[item.voice])
+            let terms = CaramelTakeSelector.terms(of: takes, reference: voice.vector, sampleRate: 48_000)
+            for (index, expected) in item.terms.enumerated() {
+                let term = try #require(terms[index])
+                print("parity: \(name) take \(index): score \(term.score), Python \(expected.score)")
+                #expect(abs(term.harmonicClarity - expected.hnr) < 1e-3)
+                #expect(abs(term.fryFraction - expected.fry_frac) < 1e-9)
+                #expect(abs(term.bleed - expected.bleed) < 1e-3)
+                #expect(abs(term.similarity - expected.sim) < 1e-4)
+                #expect(abs(term.durationDeviation - expected.dur_dev) < 1e-9)
+                #expect(abs(term.score - expected.score) < 5e-3)
+            }
+            #expect(CaramelTakeSelector.best(of: takes, reference: voice.vector, sampleRate: 48_000) == item.best)
+        }
+
+        /// The mastering, from Python's chosen take: the samples of `_master_audio` without its Opus step.
+        @Test(arguments: CaramelParity.takeCaseNames)
+        @CaramelDevice func masteringOfPythonsTakeIsEqual(name: String) async throws {
+            let (_, item, tensors) = try await CaramelParity.loadTakes(name)
+            let take = try CaramelParity.tensor("take.\(item.best).audio", in: tensors).asArray(Float.self)
+            let expected = try CaramelParity.tensor("mastered", in: tensors).asArray(Float.self)
+            let result = CaramelMastering.master(take, sampleRate: 48_000)
+            let difference = CaramelParity.maximumDifference(result.samples, expected)
+            print("parity: \(name) mastering: \(difference), loudness before \(result.loudnessBefore ?? .nan)")
+            #expect(difference <= CaramelParity.Tolerance.mastering)
+            #expect(abs(try #require(result.loudnessBefore) - (try #require(item.loudness_before))) < 1e-4)
+        }
+
+        /// The port's own takes: the first patch of each take is Python's, and the takes have lengths like Python's.
+        ///
+        /// Each patch is an input of the next, so a rounding difference grows, and after some patches a take
+        /// of the port differs from Python's as two takes of one text do. Such a take can end at another patch,
+        /// and then the scores and the choice are those of other audio. So the test has limits on the first patch
+        /// of each take, which shows that each take starts from Python's noise in a batch like Python's,
+        /// and on the lengths. It compares the choice and the audio only when every take has Python's length.
+        @Test(arguments: CaramelParity.takeCaseNames)
+        @CaramelDevice func takesOfThePortAreThoseOfPython(name: String) async throws {
+            let (runtime, item, tensors) = try await CaramelParity.loadTakes(name)
+            let tokens = try runtime.tokens(for: item.text, tone: item.toneDescription, readsPauseTags: true)
+            #expect(tokens == item.ids)
+            var takes = try runtime.makeTakes(
+                tokens: tokens,
+                voice: item.voice,
+                seed: UInt64(item.seed),
+                stepCount: item.steps,
+                count: 4
+            )
+            while !takes.isFinished { runtime.advance(&takes) }
+            print(
+                "parity: \(name) takes of \(takes.patches.map(\.count)) patches, Python \(item.patch_counts); "
+                    + "stopped \(takes.stopped), Python \(item.stopped)"
+            )
+            let lengths = takes.patches.map { Double($0.count) }
+            let median = CaramelSignal.median(item.patch_counts.map(Double.init))
+            #expect(abs(CaramelSignal.median(lengths) - median) <= CaramelParity.Tolerance.takeLength * median)
+            #expect(takes.stopped.count { $0 } >= item.stopped.count { $0 } - 1)
+            var candidates: [CaramelTakeSelector.Take] = []
+            for (index, patches) in takes.patches.enumerated() {
+                let frames = concatenated(patches, axis: 1)
+                let expected = try CaramelParity.tensor("take.\(index).patches", in: tensors)
+                let size = runtime.configuration.patchSize
+                let first = CaramelParity.compare(frames[0..., ..<size], expected[0..., ..<size])
+                print("parity: \(name) take \(index) first patch: \(first)")
+                let shared = min(patches.count, item.patch_counts[index])
+                let each = (0 ..< shared).map { patch in
+                    CaramelParity.compare(
+                        frames[0..., (patch * size) ..< ((patch + 1) * size)],
+                        expected[0..., (patch * size) ..< ((patch + 1) * size)]
+                    ).relative
+                }
+                print(
+                    "parity: \(name) take \(index) each patch: "
+                        + each.map { String(format: "%.3f", $0) }.joined(separator: " ")
+                )
+                #expect(first.relative <= CaramelParity.Tolerance.firstPatch)
+                var none: CaramelVocoder.StreamState?
+                candidates.append(
+                    CaramelTakeSelector.Take(
+                        latents: frames.asType(.float32).asArray(Float.self),
+                        featureSize: runtime.configuration.featureSize,
+                        samples: runtime.vocoder.decode(frames, state: &none),
+                        stopped: takes.stopped[index]
+                    )
+                )
+            }
+            let voice = try #require(runtime.voices[item.voice])
+            let terms = CaramelTakeSelector.terms(of: candidates, reference: voice.vector, sampleRate: 48_000)
+            let best = CaramelTakeSelector.best(of: candidates, reference: voice.vector, sampleRate: 48_000)
+            print(
+                "parity: \(name) scores \(terms.map { $0?.score ?? .nan }), Python \(item.terms.map(\.score)); "
+                    + "best \(best), Python \(item.best), margin \(item.margin)"
+            )
+            let mastered = CaramelMastering.master(candidates[best].samples, sampleRate: 48_000).samples
+            #expect(mastered.allSatisfy { abs(Double($0)) <= CaramelMastering.ceiling + 1e-6 })
+            guard takes.patches.map(\.count) == item.patch_counts else { return }
+            // Scores of two takes that are nearly equal can change places with the rounding of the patches.
+            if item.margin > 0.1 { #expect(best == item.best) }
+            guard best == item.best else { return }
+            let expected = try CaramelParity.tensor("mastered", in: tensors).asArray(Float.self)
+            let distance = CaramelParity.logSpectralDistance(mastered, expected)
+            let level = CaramelParity.levelDifference(mastered, expected)
+            print("parity: \(name) mastered audio: log-spectral distance \(distance) dB, level difference \(level) dB")
+            #expect(distance <= CaramelParity.Tolerance.logSpectralDistance)
+            #expect(abs(level) <= CaramelParity.Tolerance.levelDifference)
+        }
+
+        /// The public interface: one value of a text is the chosen take of the port, mastered.
+        @Test(arguments: CaramelParity.takeCaseNames)
+        func synthesizerGivesTheMasteredTake(name: String) async throws {
+            let item = try #require(CaramelParity.index?.take_cases.first { $0.name == name })
+            var options = SynthesisOptions()
+            options[custom: CaramelSpeechSynthesisModel.self] = .init(
+                tone: CaramelSpeechSynthesisModel.Tone(named: item.tone),
+                seed: UInt64(item.seed)
+            )
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            let audio = try await synthesizer.synthesize(
+                .caramel(item.text),
+                voice: SpeechSynthesizer.Voice(id: item.voice),
+                options: options
+            )
+            let samples = audio.samples.channels[0]
+            #expect(audio.samples.sampleRate == 48_000)
+            // The length is that of a take: a whole number of patches, near the lengths of Python's takes.
+            #expect(samples.count.isMultiple(of: 7680))
+            let median = CaramelSignal.median(item.patch_counts.map(Double.init))
+            #expect(abs(Double(samples.count / 7680) - median) <= 2 * CaramelParity.Tolerance.takeLength * median)
+            let loudness = CaramelSignal.integratedLoudness(samples.map(Double.init), sampleRate: 48_000)
+            let peak = samples.reduce(0) { max($0, abs($1)) }
+            print("parity: \(name) public value: \(samples.count) samples, \(loudness) LUFS, peak \(peak)")
+            // The gain aims for the target. The limiter takes a part of a decibel away, as in Python.
+            #expect(loudness <= CaramelMastering.targetLoudness + 0.06)
+            #expect(loudness >= CaramelMastering.targetLoudness - 0.5)
+            #expect(Double(peak) <= CaramelMastering.ceiling + 1e-6)
+        }
+    }
+
     /// The reference values of the parity tests, and the measures that compare with them.
     enum CaramelParity {
         /// The limits of the comparisons. See the README's section on parity for the reasons.
@@ -268,6 +436,10 @@
             static let logSpectralDistance: Float = 3
             /// The audio of a whole run: the difference of the levels, in decibels.
             static let levelDifference: Float = 2
+            /// The takes of a whole run: the difference of the median length from Python's, as a part of it.
+            static let takeLength = 0.25
+            /// The mastering in float64 from Python's take: the greatest difference of a sample.
+            static let mastering: Float = 1e-4
             /// The samples of the public stream and of the same runs made directly, as a part of the peak.
             static let sameRun: Float = 1e-3
         }
@@ -302,10 +474,46 @@
             }
         }
 
+        /// A run with four takes, as `generate` of the Python code makes it.
+        struct TakeItem: Decodable, Sendable {
+            struct Terms: Decodable, Sendable {
+                var hnr: Double
+                var fry_frac: Double
+                var bleed: Double
+                var sim: Double
+                var dur_dev: Double
+                var score: Double
+            }
+
+            var name: String
+            var text: String
+            var voice: String
+            var tone: String
+            var steps: Int
+            var seed: Int
+            var ids: [Int32]
+            var patch_counts: [Int]
+            var stopped: [Bool]
+            var loudness_before: Double?
+            var best: Int
+            var terms: [Terms]
+
+            var toneDescription: String {
+                CaramelSpeechSynthesisModel.Tone(named: tone)?.description ?? ""
+            }
+
+            /// The difference of the best score and the next one. A choice with a small difference is not certain.
+            var margin: Double {
+                let scores = terms.map(\.score).sorted(by: >)
+                return scores.count > 1 ? scores[0] - scores[1] : .infinity
+            }
+        }
+
         struct Index: Decodable, Sendable {
             var revision: String
             var mlx: String
             var cases: [Item]
+            var take_cases: [TakeItem]
         }
 
         struct Difference: CustomStringConvertible {
@@ -340,6 +548,20 @@
         }
 
         static var caseNames: [String] { index?.cases.map(\.name) ?? [] }
+
+        static var takeCaseNames: [String] { index?.take_cases.map(\.name) ?? [] }
+
+        /// The loaded model, a case with takes, and the case's tensors.
+        @CaramelDevice static func loadTakes(_ name: String) async throws -> (
+            CaramelRuntime, TakeItem, [String: MLXArray]
+        ) {
+            let item = try #require(index?.take_cases.first { $0.name == name })
+            let directory = try #require(directory)
+            let runtime = try await CaramelFixture.installedRuntime()
+            CaramelRuntime.hold(runtime)
+            let tensors = try loadArrays(url: directory.appending(path: "\(name).safetensors"))
+            return (runtime, item, tensors)
+        }
 
         static func item(_ name: String) throws -> Item {
             try #require(index?.cases.first { $0.name == name })

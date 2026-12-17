@@ -78,10 +78,20 @@
     /// Set ``CustomSynthesisOptions/steps`` to choose.
     /// The model reports no word timing, so the audio has no word markers.
     ///
+    /// ## Takes and loudness
+    ///
+    /// For a file or one value, the model makes four takes of each run in one batch, each from other noise,
+    /// keeps the take that scores best, and masters its loudness to about -16 LUFS,
+    /// as `generate` does in Cloudy's code.
+    /// The score prefers a clear voice that is near the stored voice and has a usual length.
+    /// The model returns the audio of such a run as one piece, when the run is complete.
+    /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time and memory.
+    /// A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
+    /// so its audio is quieter than the audio of a file.
+    ///
     /// ## What this version does not do
     ///
-    /// Cloudy's `generate` makes four takes of a text, keeps the one that scores best, and masters its loudness.
-    /// This version makes one take and returns it at the vocoder's own level, as Cloudy's `stream` does.
+    /// Cloudy's `generate` also encodes the mastered audio with Opus and decodes it again; this version does not.
     /// It also does not expand numbers, and it does not run on iOS.
     ///
     /// ## Memory
@@ -206,16 +216,28 @@
             /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
             public var steps: Int?
 
+            /// The number of takes of each run for a file or one value, from 1 through 4.
+            ///
+            /// The model makes the takes in one batch, each from other noise, and keeps the one that scores best.
+            /// More takes take more time and memory.
+            /// The default of `nil` is 4, the number of Cloudy's `generate`.
+            /// A stream or playback has one take, and it ignores this value.
+            /// A value outside the range is an error of the kind
+            /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
+            public var takes: Int?
+
             /// Creates custom options.
             ///
             /// - Parameters:
             ///   - tone: The tone of the speech.
             ///   - seed: The seed of the noise.
             ///   - steps: The number of sampling steps for each patch of audio.
-            public init(tone: Tone? = nil, seed: UInt64? = nil, steps: Int? = nil) {
+            ///   - takes: The number of takes of each run for a file or one value.
+            public init(tone: Tone? = nil, seed: UInt64? = nil, steps: Int? = nil, takes: Int? = nil) {
                 self.tone = tone
                 self.seed = seed
                 self.steps = steps
+                self.takes = takes
             }
         }
 
@@ -405,6 +427,11 @@
         var tone: String
         var seed: UInt64
         var steps: Int
+        /// The number of takes of each run. A run with several takes keeps the one that scores best.
+        var takes: Int
+        /// Whether each run is whole before any of it is returned, with its loudness mastered,
+        /// as in `generate` of Cloudy's code. Without it, a run is one take in pieces, as in `stream`.
+        var isWhole: Bool
 
         /// The seed of Cloudy's code.
         static let defaultSeed: UInt64 = 697
@@ -413,6 +440,9 @@
         /// The default steps of `generate` in Cloudy's code.
         static let wholeSteps = 16
         static let stepRange = 2 ... 64
+        /// The default takes of `generate` in Cloudy's code, which makes at most this number.
+        static let wholeTakes = 4
+        static let takeRange = 1 ... 4
 
         /// Checks a request and plans its runs.
         ///
@@ -454,6 +484,15 @@
             } else {
                 self.steps = request.delivery == .whole ? Self.wholeSteps : Self.incrementalSteps
             }
+
+            if let takes = custom?.takes, !Self.takeRange.contains(takes) {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The takes must be from \(Self.takeRange.lowerBound) through \(Self.takeRange.upperBound); "
+                        + "the value is \(takes)."
+                )
+            }
+            isWhole = request.delivery == .whole
+            takes = isWhole ? custom?.takes ?? Self.wholeTakes : 1
 
             readsPauseTags = request.text.markup == .caramel
             segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)

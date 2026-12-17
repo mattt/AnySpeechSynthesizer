@@ -185,8 +185,7 @@
                         configuration: configuration
                     )
                 }
-                // The vector of a voice scores takes, which this version does not make.
-                try voiceWeights.finish { $0.hasSuffix(".vec") }
+                try voiceWeights.finish()
                 return (model, vocoder, voices)
             }
             self.init(
@@ -327,6 +326,90 @@
             }
         }
 
+        /// Starts several takes of one segment, which the model makes in one batch.
+        ///
+        /// The model reads the voice and the text once. Take `k` starts from the noise of the seed `seed + k`,
+        /// so the first take starts from the noise of a run with one take.
+        ///
+        /// - Parameters:
+        ///   - tokens: The tokens from ``tokens(for:tone:readsPauseTags:)``.
+        ///   - voice: The identifier of a voice.
+        ///   - count: The number of takes.
+        /// - Throws: The errors of ``makeGeneration(tokens:voice:seed:stepCount:noise:)``.
+        func makeTakes(
+            tokens: [Int32],
+            voice: String,
+            seed: UInt64,
+            stepCount: Int,
+            count: Int
+        ) throws -> CaramelTakes {
+            guard let voice = voices[voice] else {
+                throw SpeechSynthesisError.voiceNotFound("Caramel-2 has no voice with the identifier \(voice).")
+            }
+            return try Device.withDefaultDevice(.gpu) {
+                let prefill = try model.prefill(tokens: tokens, voice: voice)
+                func each(_ array: MLXArray) -> MLXArray { repeated(array, count: count, axis: 0) }
+                let noise = concatenated(
+                    (0 ..< count).map { self.noise(seed: seed &+ UInt64($0), patchCount: prefill.patchLimit) },
+                    axis: 1
+                )
+                let previous = MLXArray.zeros(
+                    [count, configuration.patchSize, configuration.featureSize],
+                    dtype: model.dtype
+                )
+                let generation = CaramelGeneration(
+                    hidden: each(prefill.hidden),
+                    residual: each(prefill.residual),
+                    previous: previous,
+                    caches: prefill.caches.map(each),
+                    noise: noise,
+                    prefixLength: prefill.prefixLength,
+                    patchLimit: prefill.patchLimit,
+                    schedule: schedule(stepCount: stepCount)
+                )
+                eval([generation.hidden, generation.residual, previous, noise] + generation.caches)
+                return CaramelTakes(generation: generation, count: count)
+            }
+        }
+
+        /// Makes the next patch of every take, and marks the takes that the model ends.
+        ///
+        /// The takes end as in the original's `_patches_batch`: a take ends when the model decides to stop
+        /// after its third patch. When half of the takes have ended, the others get a limit of patches
+        /// from the median length of the ended takes, and a take that reaches a limit did not stop by itself.
+        func advance(_ takes: inout CaramelTakes) {
+            guard !takes.isFinished else { return }
+            let (flowStep, autoregressiveStep) = (parts!.flowStep, parts!.autoregressiveStep)
+            Device.withDefaultDevice(.gpu) {
+                let schedule = takes.generation.schedule
+                let conditions = model.flowConditions(
+                    hidden: takes.generation.hidden,
+                    residual: takes.generation.residual
+                )
+                let previous = model.flowPrevious(takes.generation.previous)
+                var patch = takes.generation.noise[takes.generation.patchCount]
+                for step in schedule.schedule.skippedSteps ..< schedule.schedule.stepCount {
+                    patch =
+                        flowStep([
+                            patch, conditions, schedule.timeEmbeddings[step], previous, schedule.weights[step],
+                            schedule.timeSteps[step],
+                        ])[0]
+                }
+                let position = MLXArray(Int32(takes.generation.prefixLength + takes.generation.patchCount))
+                let output = autoregressiveStep(
+                    [takes.generation.hidden, patch, position] + takes.generation.caches
+                )
+                let stop = output[0]
+                takes.generation.hidden = output[1]
+                takes.generation.residual = output[2]
+                takes.generation.caches = Array(output[3...])
+                takes.generation.previous = patch
+                eval([stop, patch, takes.generation.hidden, takes.generation.residual] + takes.generation.caches)
+                takes.generation.patchCount += 1
+                takes.record(patch: patch, stops: stop.asArray(Int32.self))
+            }
+        }
+
         /// Returns to the system the GPU buffers that MLX keeps for reuse.
         func releaseBuffers() {
             Memory.clearCache()
@@ -354,6 +437,60 @@
         /// The model's stop decision for the newest patch: 1 to stop.
         var lastStopDecision: Int32 = 0
         var isFinished = false
+    }
+
+    /// The takes of one segment, which the model makes in one batch. They belong to the thread of ``CaramelDevice``.
+    struct CaramelTakes {
+        /// The state of the batch. Its arrays have one row for each take.
+        var generation: CaramelGeneration
+        let count: Int
+        /// The patches of each take, each with the shape `[1, patchSize, featureSize]`.
+        private(set) var patches: [[MLXArray]]
+        /// Whether the model ended each take by itself.
+        private(set) var stopped: [Bool]
+        /// The numbers of patches of the takes that have ended, in the order in which they ended.
+        private(set) var finishedLengths: [Int] = []
+        /// The most patches of a take. It becomes less when half of the takes have ended.
+        private(set) var limit: Int
+        private(set) var isFinished = false
+
+        init(generation: CaramelGeneration, count: Int) {
+            self.generation = generation
+            self.count = count
+            patches = [[MLXArray]](repeating: [], count: count)
+            stopped = [Bool](repeating: false, count: count)
+            limit = generation.patchLimit
+        }
+
+        /// The limit of patches after some takes have ended, as the original computes it:
+        /// 1.35 times the median length of the ended takes, and 4 patches more.
+        ///
+        /// - Returns: The new limit, or `nil` while fewer than half of the takes have ended.
+        static func limit(finishedLengths: [Int], count: Int, patchLimit: Int) -> Int? {
+            guard finishedLengths.count >= (count + 1) / 2, !finishedLengths.isEmpty else { return nil }
+            return min(patchLimit, Int(CaramelSignal.median(finishedLengths.map(Double.init)) * 1.35) + 4)
+        }
+
+        /// Adds the newest patch of the batch to the takes that have not ended.
+        ///
+        /// - Parameters:
+        ///   - patch: The patch of every take, with the shape `[count, patchSize, featureSize]`.
+        ///   - stops: The model's stop decision for each take: 1 to stop.
+        mutating func record(patch: MLXArray, stops: [Int32]) {
+            let made = generation.patchCount
+            for take in 0 ..< count where !stopped[take] {
+                patches[take].append(patch[take ..< take + 1])
+                if made > 3, stops[take] == 1 {
+                    stopped[take] = true
+                    finishedLengths.append(made)
+                }
+            }
+            if let limit = Self.limit(finishedLengths: finishedLengths, count: count, patchLimit: generation.patchLimit)
+            {
+                self.limit = limit
+            }
+            if stopped.allSatisfy({ $0 }) || made >= limit { isFinished = true }
+        }
     }
 
     /// A queue that admits one caller at a time, in the order in which the callers arrive.
@@ -631,6 +768,7 @@
                     isAdmitted = true
                 }
                 try Task.checkCancellation()
+                if plan.isWhole { return try nextWholeRun() }
                 while true {
                     if generation == nil {
                         guard segmentIndex < plan.segments.count else {
@@ -666,6 +804,79 @@
                 end()
                 throw error
             }
+        }
+
+        /// Makes the next run whole: its takes, the choice among them, and the mastering of the chosen take.
+        ///
+        /// This is `generate` of the original for one text. The takes are a batch of the model,
+        /// the vocoder decodes each take in one call, and the scores and the mastering compute on the CPU.
+        ///
+        /// - Returns: The audio of the run, or `nil` after the last run.
+        private func nextWholeRun() throws -> AudioSamples? {
+            guard segmentIndex < plan.segments.count else {
+                end()
+                return nil
+            }
+            let tokens = try runtime.tokens(
+                for: plan.segments[segmentIndex],
+                tone: plan.tone,
+                readsPauseTags: plan.readsPauseTags
+            )
+            segmentIndex += 1
+            guard let voice = runtime.voices[plan.voice] else {
+                throw SpeechSynthesisError.voiceNotFound("Caramel-2 has no voice with the identifier \(plan.voice).")
+            }
+            // The latent frames of each take, with the shape `[1, frames, featureSize]`.
+            var latents: [(frames: MLXArray, stopped: Bool)] = []
+            if plan.takes > 1 {
+                var takes = try runtime.makeTakes(
+                    tokens: tokens,
+                    voice: plan.voice,
+                    seed: plan.seed,
+                    stepCount: plan.steps,
+                    count: plan.takes
+                )
+                try Task.checkCancellation()
+                while !takes.isFinished {
+                    runtime.advance(&takes)
+                    try Task.checkCancellation()
+                }
+                latents = zip(takes.patches, takes.stopped).map { (concatenated($0, axis: 1), $1) }
+            } else {
+                var generation = try runtime.makeGeneration(
+                    tokens: tokens,
+                    voice: plan.voice,
+                    seed: plan.seed,
+                    stepCount: plan.steps
+                )
+                try Task.checkCancellation()
+                var patches: [MLXArray] = []
+                while let patch = runtime.nextPatch(of: &generation) {
+                    patches.append(patch)
+                    try Task.checkCancellation()
+                }
+                // The original counts one take as a take that stopped.
+                latents = [(concatenated(patches, axis: 1), true)]
+            }
+            var takes: [CaramelTakeSelector.Take] = []
+            for (frames, stopped) in latents {
+                var none: CaramelVocoder.StreamState?
+                let samples = runtime.vocoder.decode(frames, state: &none)
+                takes.append(
+                    CaramelTakeSelector.Take(
+                        latents: frames.asType(.float32).asArray(Float.self),
+                        featureSize: runtime.configuration.featureSize,
+                        samples: samples,
+                        stopped: stopped
+                    )
+                )
+                try Task.checkCancellation()
+            }
+            latents = []
+            runtime.releaseBuffers()
+            let best = CaramelTakeSelector.best(of: takes, reference: voice.vector, sampleRate: runtime.sampleRate)
+            let mastered = CaramelMastering.master(takes[best].samples, sampleRate: runtime.sampleRate)
+            return AudioSamples(mastered.samples, sampleRate: runtime.sampleRate)
         }
 
         /// Frees the run's state, and lets the next run start.

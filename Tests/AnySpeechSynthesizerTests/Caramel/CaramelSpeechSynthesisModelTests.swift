@@ -115,6 +115,35 @@
             )
         }
 
+        /// A file or one value has four takes of each run by default, and a stream has one.
+        @Test func planHasTakesOnlyForAWholeDelivery() async throws {
+            func plan(_ delivery: SpeechSynthesisRequest.Delivery, takes: Int? = nil) throws -> CaramelPlan {
+                try CaramelPlan(
+                    request: SpeechSynthesisRequest(
+                        text: SpeechText("Hello."),
+                        options: options(.init(takes: takes)),
+                        delivery: delivery
+                    ),
+                    capabilities: model.capabilities
+                )
+            }
+            #expect(try plan(.whole).takes == 4)
+            #expect(try plan(.whole).isWhole)
+            #expect(try plan(.whole).steps == 16)
+            #expect(try plan(.incremental).takes == 1)
+            #expect(try !plan(.incremental).isWhole)
+            for takes in 1 ... 4 {
+                #expect(try plan(.whole, takes: takes).takes == takes)
+                // A stream has one take, whatever the value.
+                #expect(try plan(.incremental, takes: takes).takes == 1)
+            }
+            for takes in [-1, 0, 5] {
+                for delivery in [SpeechSynthesisRequest.Delivery.whole, .incremental] {
+                    await expectError(.unsupportedConfiguration) { _ = try plan(delivery, takes: takes) }
+                }
+            }
+        }
+
         /// The model has the six tones of Cloudy's code and no other.
         @Test func toneHasOnlyTheSixNamesOfPython() throws {
             typealias Tone = CaramelSpeechSynthesisModel.Tone

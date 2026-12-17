@@ -326,13 +326,15 @@ downloading them (2.4 GB) if needed.
 $ swift run --traits MLX speak prepare --model caramel
 $ swift run --traits MLX speak "Hello, world." --model caramel
 $ swift run --traits MLX speak "I can't believe it." --model caramel --tone happy --seed 7 --steps 10
+$ swift run --traits MLX speak "Hello, world." --model caramel --takes 2 --output hello.wav
 $ swift run --traits MLX speak voices --model caramel
 $ swift run --traits MLX speak status --model caramel
 ```
 
 `--tone` takes one of `normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`;
 another name is an error.
-Only the caramel model reads `--tone`, `--seed`, and `--steps`; the system model ignores them.
+`--takes` sets the number of takes of each run for a file, from 1 through 4.
+Only the caramel model reads `--tone`, `--seed`, `--steps`, and `--takes`; the system model ignores them.
 Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
@@ -506,34 +508,55 @@ A request keeps its turn from its first piece until it returns its last piece or
 The model makes a piece only when the synthesizer reads it,
 so a stream that the app stops reading, and still holds, keeps the other requests waiting.
 
+#### Takes and loudness
+
+For a file or a single value, the model makes four takes of each run in one batch,
+each from other noise, as `generate` does in Cloudy's code.
+It keeps the take that scores best and masters its loudness to about -16 LUFS,
+with a peak limit of -1.35 dB.
+The score prefers a clear voice that is near the stored voice and has a usual length.
+The audio of such a run arrives as one piece when the run is complete.
+
+```swift
+var options = SynthesisOptions()
+options[custom: CaramelSpeechSynthesisModel.self] = .init(takes: 2)
+try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav"), options: options)
+```
+
+`takes` is from 1 through 4. Fewer takes use less time and memory; one take is still mastered.
+A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
+so it is quieter than a file of the same text.
+
 #### What this version does not do
 
-Cloudy's `generate` makes four takes of a text, keeps the take that scores best,
-and masters its loudness.
-This version makes one take and returns it at the vocoder's own level, as Cloudy's `stream` does.
+Cloudy's `generate` encodes the mastered audio with Opus and decodes it again; this version doesn't.
 It doesn't expand numbers, clone voices, or report word timing,
 and it doesn't run on iOS.
 
 #### Performance and memory
 
 These measurements used release builds with MLX Swift 0.33.1
-on an M4 Max with 36 GB of memory running macOS 27.0.1, on 2026-12-16.
+on an M4 Max with 36 GB of memory running macOS 27.0.1, on 2026-12-17,
+with no other work on the Mac.
 Model files were in the system's file cache.
 
-| | 7 steps | 16 steps |
-| --- | --- | --- |
-| Time to the first audio of a stream | 0.15 to 0.75 s | 0.45 to 0.48 s |
-| Time for 1 s of audio | 0.56 to 0.81 s | 1.31 to 1.37 s |
-| Time for one patch (160 ms of audio) | 0.06 to 0.10 s | 0.18 to 0.20 s |
+| | Stream, 7 steps | Stream, 16 steps | File, 1 take | File, 4 takes |
+| --- | --- | --- | --- | --- |
+| Time to the first audio | 0.07 to 0.08 s | 0.14 to 0.15 s | The whole run | The whole run |
+| Time for 1 s of audio | 0.21 to 0.23 s | 0.43 s | 0.43 to 0.44 s | 0.85 to 1.18 s |
+| Time for one patch (160 ms of audio) | 0.03 s | 0.06 s | 0.06 s | |
 
-With 16 steps, the model is slower than real time on this Mac.
-With 7 steps, the first two streams of a process were slower, at up to 1.5 s for 1 s of audio.
-The first stream of a process also loads the weights, which took 0.6 to 1.8 s,
-and its first audio came after 0.5 to 1.6 s.
-Cloudy's Python code took 0.64 to 0.68 s for 1 s of audio with 7 steps on the same Mac.
+A file has no audio before its first run is complete,
+so a text of one run of 5 s waits 2.2 s with one take and 4.9 s with four.
+Four takes of 12 texts took 0.89 to 1.00 s for 1 s of audio; some short texts took more.
+The first stream of a process also loads the weights, which took 0.5 to 0.7 s,
+and compiles the model's steps: with the weights loaded, its first audio came after 0.4 s.
+Mastering does not add a measurable time: a file with one take has the speed of a stream with 16 steps.
 
 The loaded weights use 2.3 GB.
-Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.1 GB.
+Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.6 GB with one take
+and 4.4 GB with four takes.
+A stream of the same text had a peak of 2.7 GB in MLX's own count.
 Runs share the loaded weights.
 The weights stay loaded for 30 seconds after the last request is released,
 which can be later than the end of its audio.
@@ -543,7 +566,8 @@ It restores the previous limit afterward unless the app has set another one.
 
 #### Parity with Cloudy's code
 
-`mise run test:parity` compares the port with tensors from `caramel.py` for four runs.
+`mise run test:parity` compares the port with tensors from `caramel.py` for four runs
+and for two texts with four takes each.
 The model's arithmetic is in bfloat16, where one unit in the last place is up to 0.8% of a value.
 
 | Stage | Limit | Measured |
@@ -555,6 +579,10 @@ The model's arithmetic is in bfloat16, where one unit in the last place is up to
 | Number of patches of a whole run | Equal | Equal |
 | Audio of a whole run: log-spectral distance | 3 dB | 0.11 to 0.90 dB |
 | Audio of a whole run: level | 2 dB | 0.03 to 1.05 dB |
+| Score of a take, from Python's patches and audio | 0.005 | 0.0000002 |
+| Mastered audio, from Python's take | 0.0001 | 0.0000000003 |
+| First patch of each of four takes | 5% of the peak | 0.7 to 4.4% |
+| Median number of patches of four takes | 25% | 6 to 9% |
 
 The first three stages have limits near one rounding step, because they start from Python's own values.
 In a whole run, each patch is an input of the next, so a rounding difference grows:
@@ -562,11 +590,22 @@ later patches of the port and of Python differ as two takes of one text do.
 For that reason, the whole run has limits on what a listener hears,
 the length and the spectrum and level of the audio, and no limit on each patch.
 
+The takes of the port are also other takes than Python's after their first patches.
+For one of the two texts, the four takes had 28, 35, 30, and 34 patches,
+where Python's had 28, 29, 30, and 42, and the port kept the second take where Python kept the first.
+For the other text, both kept the fourth take.
+The scoring and the mastering are in float64 on the CPU, so from the same input they give Python's values.
+The tests in `CaramelSignalTests` compare the filters, the loudness meter, the scores, and the mastering
+with values from SciPy 1.15.3, NumPy 2.2.6, and pyloudnorm 0.2.0, and they need no model files.
+
 A recognizer transcribed 10 sentences (144 words) from each implementation and voice,
 with `hear --backend apple` on 2026-12-16.
 With numerals and contractions counted as their words, the word error rate was
 2.8 to 4.2% for the port and 2.1 to 4.9% for Cloudy's `stream`.
 Most errors were the same words in both, such as "quit" for "quick".
+On 2026-12-17, the same measurement of the port gave 2.1 to 6.2% for a stream,
+1.4 to 5.6% for a file with one take, and 2.8 to 3.5% for a file with four takes.
+These rates are 2 to 9 wrong words of 144, so the differences between them are within chance.
 
 #### License
 
@@ -659,7 +698,7 @@ Provide any credits in `attribution`.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
-  It makes one take of each run of sentences, without the loudness mastering of Cloudy's `generate`.
+  A stream or playback has one take of each run, without the loudness mastering that a file has.
   The package's tests run it with MLX Swift 0.33.1 only.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

@@ -61,6 +61,24 @@
             return array
         }
 
+        /// Takes the values of a small tensor in float32, converted from the file's own type and no other.
+        func values(_ name: String, shape: [Int]) throws -> [Float] {
+            if let make {
+                made[name] = shape
+                return make(name, shape).asType(.float32).asArray(Float.self)
+            }
+            guard let array = arrays[name] else {
+                throw SpeechSynthesisError.unsupportedConfiguration("\(file) has no tensor with the name \(name).")
+            }
+            guard array.shape == shape else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The tensor \(name) in \(file) has the shape \(array.shape); the model needs \(shape)."
+                )
+            }
+            taken.insert(name)
+            return array.asType(.float32).asArray(Float.self)
+        }
+
         /// Takes the weights of several linear layers that read one input, as the weight of one layer.
         ///
         /// One product with the joined weight gives the outputs of all the layers.

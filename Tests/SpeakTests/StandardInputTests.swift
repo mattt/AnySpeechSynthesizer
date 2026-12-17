@@ -162,7 +162,9 @@ struct StandardInputTests {
             defer { try? FileManager.default.removeItem(at: scratch) }
             let output = scratch.appending(path: "speech.wav")
             let (process, _, errors, exit) = try start(
-                arguments: ["Hello.", "--tone", "happy", "--seed", "3", "--steps", "9", "--output", output.path]
+                arguments: [
+                    "Hello.", "--tone", "happy", "--seed", "3", "--steps", "9", "--takes", "2", "--output", output.path,
+                ]
             )
             await waitForExit(of: process, exit)
             let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)

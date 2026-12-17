@@ -491,13 +491,15 @@
         let baseValues: MLXArray
         let residualKeys: MLXArray
         let residualValues: MLXArray
+        /// A mean latent frame of the voice, which scores the takes of a run.
+        let vector: [Float]
 
         /// The number of positions of the prefix.
         var length: Int { baseKeys.dim(3) }
 
         /// Takes a voice's tensors from `voices.safetensors`.
         ///
-        /// The file also has a vector for each voice, `vec`, which scores takes. This version does not read it.
+        /// The file also has a vector for each voice, `vec`, which scores takes.
         init(_ weights: CaramelWeights, identifier: String, configuration: CaramelConfiguration) throws {
             let backbone = configuration.backbone
             func cache(_ name: String, layers: Int) throws -> MLXArray {
@@ -517,6 +519,7 @@
             baseValues = try cache("bv", layers: backbone.layerCount)
             residualKeys = try cache("rk", layers: backbone.residualLayerCount)
             residualValues = try cache("rv", layers: backbone.residualLayerCount)
+            vector = try weights.values("\(identifier).vec", shape: [configuration.featureSize])
             let length = baseKeys.dim(3)
             guard baseValues.dim(3) == length, residualKeys.dim(3) == length, residualValues.dim(3) == length else {
                 throw SpeechSynthesisError.unsupportedConfiguration(

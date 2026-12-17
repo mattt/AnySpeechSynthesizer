@@ -1,4 +1,5 @@
 #if MLX
+    import AVFAudio
     import Foundation
     import MLX
     import Testing
@@ -110,6 +111,8 @@
         /// Writes the speech of each line of a text file, for a recognizer to transcribe.
         ///
         /// `CARAMEL_AUDIO_TEXTS` names the file, and `CARAMEL_AUDIO_DIR` the directory for the WAV files.
+        /// The files are those of a stream with 7 steps, and of a file with 16 steps and one take or four takes.
+        /// `CARAMEL_AUDIO_VOICE` names one voice, for a run that writes the files of that voice only.
         @Test(.enabled(if: ProcessInfo.processInfo.environment["CARAMEL_AUDIO_DIR"] != nil))
         func writesAudio() async throws {
             let environment = ProcessInfo.processInfo.environment
@@ -117,21 +120,81 @@
             let texts = try String(contentsOfFile: try #require(environment["CARAMEL_AUDIO_TEXTS"]), encoding: .utf8)
                 .split(separator: "\n").map(String.init)
             let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
-            for voice in ["caramel-2-female", "caramel-2-male"] {
-                for steps in [7, 16] {
-                    var options = SynthesisOptions()
-                    options[custom: CaramelSpeechSynthesisModel.self] = .init(steps: steps)
+            let clock = ContinuousClock()
+            let voices = environment["CARAMEL_AUDIO_VOICE"].map { [$0] } ?? ["caramel-2-female", "caramel-2-male"]
+            for voice in voices {
+                let voiceValue = SpeechSynthesizer.Voice(id: voice)
+                for takes in [0, 1, 4] {
+                    var time = Duration.zero
+                    var frameCount = 0
                     for (index, text) in texts.enumerated() {
-                        let name = String(format: "%@-%d-%02d.wav", voice, steps, index)
-                        try await synthesizer.synthesize(
-                            SpeechText(text),
-                            voice: SpeechSynthesizer.Voice(id: voice),
-                            to: directory.appending(path: name),
-                            options: options
-                        )
+                        let kind = takes == 0 ? "stream-7" : "file-16-takes-\(takes)"
+                        let file = directory.appending(path: String(format: "%@-%@-%02d.wav", voice, kind, index))
+                        let start = clock.now
+                        var samples: [Float] = []
+                        if takes == 0 {
+                            for try await audio in synthesizer.streamSynthesis(of: SpeechText(text), voice: voiceValue)
+                            {
+                                samples += audio.samples.channels[0]
+                            }
+                        } else {
+                            var options = SynthesisOptions()
+                            options[custom: CaramelSpeechSynthesisModel.self] = .init(takes: takes)
+                            samples =
+                                try await synthesizer.synthesize(SpeechText(text), voice: voiceValue, options: options)
+                                .samples.channels[0]
+                        }
+                        time += clock.now - start
+                        frameCount += samples.count
+                        let buffer = try SynthesizedAudio(
+                            samples: AudioSamples(samples, sampleRate: 48_000),
+                            framePosition: 0
+                        ).makeBuffer()
+                        let settings: [String: Any] = [
+                            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000.0,
+                            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false,
+                        ]
+                        try AVAudioFile(
+                            forWriting: file,
+                            settings: settings,
+                            commonFormat: .pcmFormatFloat32,
+                            interleaved: false
+                        ).write(from: buffer)
                     }
+                    let audioSeconds = Double(frameCount) / 48_000
+                    print(
+                        "measure: \(voice) \(takes == 0 ? "stream with 7 steps" : "file with 16 steps and \(takes) takes"): "
+                            + "\(String(format: "%.1f", audioSeconds)) s of audio in "
+                            + "\(String(format: "%.1f", seconds(time))) s, "
+                            + "real-time factor \(String(format: "%.2f", seconds(time) / audioSeconds))"
+                    )
                 }
             }
+        }
+
+        /// The time of a file or one value, with one take and with four, and the memory of MLX.
+        @Test(arguments: [1, 4])
+        func whole(takes: Int) async throws {
+            let clock = ContinuousClock()
+            var options = SynthesisOptions()
+            options[custom: CaramelSpeechSynthesisModel.self] = .init(takes: takes)
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            Memory.peakMemory = 0
+            for (index, text) in ([Self.texts[0]] + Self.texts).enumerated() {
+                let start = clock.now
+                let audio = try await synthesizer.synthesize(SpeechText(text), options: options)
+                let total = seconds(clock.now - start)
+                let audioSeconds = Double(audio.samples.frameCount) / 48_000
+                print(
+                    "measure: \(takes) takes, \(index == 0 ? "first value" : "value \(index)"): "
+                        + "\(String(format: "%.2f", audioSeconds)) s of audio in \(String(format: "%.2f", total)) s, "
+                        + "real-time factor \(String(format: "%.2f", total / audioSeconds))"
+                )
+            }
+            print(
+                "measure: \(takes) takes, MLX active \(megabytes(Memory.activeMemory)), "
+                    + "peak \(megabytes(Memory.peakMemory)), cache \(megabytes(Memory.cacheMemory))"
+            )
         }
 
         /// The time to the first piece of audio and the speed of a stream, for each number of steps.

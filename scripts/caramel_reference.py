@@ -5,8 +5,10 @@ The file imports `caramel.py` from the path that `--source` names, after it chec
 It has two commands:
 
 - `fixtures` writes the small files in `Tests/AnySpeechSynthesizerTests/Caramel/Fixtures`,
-  which are in the repository: token identifiers, schedules, tables, and the names and shapes of the weights.
-- `dump` writes the tensors of whole runs, which are not in the repository, for `mise run test:parity`.
+  which are in the repository: token identifiers, schedules, tables, the names and shapes of the weights,
+  and the values of the choice among takes and of the mastering for signals that the file computes.
+- `dump` writes the tensors of whole runs and of runs with four takes,
+  which are not in the repository, for `mise run test:parity`.
 - `audio` writes the audio of `CaramelEngine.stream` for each line of a text file, as WAV files,
   to compare the speech of the Python code with the speech of the port.
 
@@ -14,15 +16,23 @@ The `dump` command repeats the statements of `CaramelEngine._patches` in `carame
 (https://huggingface.co/naklecha/caramel-2, revision c9d3330b16626cbbf49339387c67386326aed792),
 Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so), licensed under the Apache License, Version 2.0.
 The statements were changed: they keep the value of each stage. See the NOTICE file.
+
+The file calls `_score_candidates`, `_master_audio`, and `_patches_batch` of `caramel.py` as they are.
+It reads the values inside the first two with Python's trace function, and it does not repeat their statements.
+`_master_audio` runs without its Opus step, which needs the `ffmpeg` program: the port does not have that step.
 """
 
 import argparse
+import contextlib
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
+import math
 import shutil
 import struct
 import sys
+import types
 from pathlib import Path
 
 # The digest of caramel.py at revision c9d3330b16626cbbf49339387c67386326aed792.
@@ -123,36 +133,287 @@ DUMP_CASES = [
 ]
 
 
+# Runs with four takes. Python's `generate` has 16 steps by default.
+TAKE_CASES = [
+    {
+        "name": "takes-female-normal",
+        "text": "Hey, um... I'm Caramel. This is actually my voice.",
+        "voice": "caramel-2-female",
+        "tone": "normal",
+        "steps": 16,
+        "seed": 697,
+    },
+    {
+        "name": "takes-male-serious",
+        "text": "Wait, hold on, you actually got the apartment?",
+        "voice": "caramel-2-male",
+        "tone": "serious",
+        "steps": 16,
+        "seed": 3,
+    },
+]
+
+
 SUBSTITUTED_MODULES = []
 
 
+class Unavailable:
+    """A value of a library that the system refused. It has any attribute, and a call of it is an error."""
+
+    def __init__(self, name):
+        object.__setattr__(self, "_name", name)
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return Unavailable(f"{self._name}.{name}")
+
+    def __call__(self, *args, **kwargs):
+        raise RuntimeError(f"{self._name} is not available: the system refused its library")
+
+
+class UnavailableModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return Unavailable(f"{self.__name__}.{name}")
+
+
 def substitute_modules_that_do_not_load() -> None:
-    """Put a placeholder in place of each SciPy module that the system cannot load.
+    """Put a placeholder in place of each compiled module that the system cannot load.
 
     `caramel.py` imports `scipy.signal` and `scipy.ndimage` for the choice among takes and for the mastering.
-    This file calls neither. On macOS 27.0.1, the wheel of the pinned SciPy 1.15.3 has a library that
-    the system's loader refuses, so the import of `scipy.signal` fails.
-    A placeholder lets `caramel.py` load, and it raises an error if any code uses it.
+    On macOS 27.0.1, the wheel of the pinned SciPy 1.15.3 has libraries that the system's loader refuses:
+    PROPACK, COBYLA, and three integrators of differential equations, which SciPy loads with `scipy.signal`.
+    The filters and the functions of `scipy.ndimage` that `caramel.py` calls do not use them.
+    A placeholder lets SciPy load, and it raises an error if any code calls it.
     """
-    import importlib
-    import types
+    from importlib import machinery
 
-    for name in ("scipy.signal", "scipy.ndimage"):
+    create, execute = machinery.ExtensionFileLoader.create_module, machinery.ExtensionFileLoader.exec_module
+
+    def create_module(self, spec):
         try:
-            importlib.import_module(name)
+            return create(self, spec)
         except ImportError as error:
-            reason = str(error).split(":")[0]
+            if "zero-fill section" not in str(error):
+                raise
+            SUBSTITUTED_MODULES.append(spec.name)
+            print(f"note: {spec.name} does not load on this system; a placeholder takes its place", file=sys.stderr)
+            return UnavailableModule(spec.name)
 
-            def unavailable(attribute, name=name, reason=reason):
-                raise RuntimeError(f"{name}.{attribute} is not available: {name} did not load ({reason})")
+    def exec_module(self, module):
+        return None if isinstance(module, UnavailableModule) else execute(self, module)
 
-            placeholder = types.ModuleType(name)
-            placeholder.__getattr__ = unavailable
-            sys.modules[name] = placeholder
-            parent, _, child = name.rpartition(".")
-            setattr(sys.modules[parent], child, placeholder)
-            SUBSTITUTED_MODULES.append(name)
-            print(f"note: {name} does not load on this system; a placeholder takes its place", file=sys.stderr)
+    machinery.ExtensionFileLoader.create_module = create_module
+    machinery.ExtensionFileLoader.exec_module = exec_module
+
+
+@contextlib.contextmanager
+def without_ffmpeg(caramel):
+    """Make `_master_audio` find no `ffmpeg` program, so that it skips its Opus step."""
+
+    class NoProgram(type(Path())):
+        def exists(self, *args, **kwargs):
+            return False if self.name == "ffmpeg" else super().exists(*args, **kwargs)
+
+    which, path = caramel.shutil.which, caramel.Path
+    caramel.shutil.which = lambda name, *args, **kwargs: None if name == "ffmpeg" else which(name, *args, **kwargs)
+    caramel.Path = NoProgram
+    try:
+        yield
+    finally:
+        caramel.shutil.which, caramel.Path = which, path
+
+
+@contextlib.contextmanager
+def traced(function_name: str, names: tuple, key: str | None = None):
+    """Record the values of local variables of a function while it runs.
+
+    The record has the newest values of `names` for each value of the local variable `key`,
+    or one entry under `None` without a key. A value is recorded when every name has one.
+    """
+    record = {}
+
+    def local(frame, event, argument):
+        if event in ("line", "return") and all(name in frame.f_locals for name in names):
+            entry = frame.f_locals.get(key) if key else None
+            record[entry] = {name: frame.f_locals[name] for name in names}
+        return local
+
+    def call(frame, event, argument):
+        return local if frame.f_code.co_name == function_name else None
+
+    previous = sys.gettrace()
+    sys.settrace(call)
+    try:
+        yield record
+    finally:
+        sys.settrace(previous)
+
+
+SCORE_TERMS = ("hnr", "fry_frac", "bleed", "sim", "dur_dev", "score")
+
+
+def score_candidates(caramel, candidates: list, reference) -> dict:
+    """Call `_score_candidates`, and return its choice with the terms of each take's score."""
+    with traced("_score_candidates", SCORE_TERMS, key="idx") as record:
+        best = caramel._score_candidates(candidates, reference, caramel.SAMPLE_RATE)
+    if sorted(record) != list(range(len(candidates))):
+        sys.exit("error: the trace of _score_candidates does not have every take")
+    terms = [{name: float(record[index][name]) for name in SCORE_TERMS} for index in range(len(candidates))]
+    if max(range(len(terms)), key=lambda index: (terms[index]["score"], -index)) != best:
+        sys.exit("error: the traced scores do not give the choice of _score_candidates")
+    return {"best": int(best), "terms": terms}
+
+
+def master_audio(caramel, audio):
+    """Call `_master_audio` without its Opus step, and return the result with the loudness that it measured."""
+    with without_ffmpeg(caramel), traced("_master_audio", ("before",)) as record:
+        mastered = caramel._master_audio(audio, caramel.SAMPLE_RATE)
+    before = record[None]["before"] if record else None
+    return mastered, (float(before) if before is not None and math.isfinite(before) else None)
+
+
+def noise_values(count: int, seed: int):
+    """Values from -0.5 to 0.5 of a linear congruential generator, which the tests compute again in Swift."""
+    import numpy as np
+
+    values, state = np.empty(count, dtype=np.float64), seed
+    for index in range(count):
+        state = (state * 1664525 + 1013904223) & 0xFFFFFFFF
+        values[index] = state / 4294967296.0 - 0.5
+    return values
+
+
+def synthetic_voice(count: int, pitch: float, seed: int, gain: float, noise: float = 0.01, floor: float = 0.02):
+    """A signal like speech: six harmonics of a pitch in bursts of 350 ms with pauses of 150 ms, and noise.
+
+    `CaramelSignalFixture.voice` in the tests computes the same samples.
+    """
+    import numpy as np
+
+    index = np.arange(count, dtype=np.float64)
+    voice = np.zeros(count, dtype=np.float64)
+    for harmonic in range(1, 7):
+        voice += np.sin(2.0 * math.pi * pitch * harmonic * index / 48000.0) / harmonic
+    envelope = np.where((np.arange(count) % 24000) < 16800, 1.0, floor)
+    return (gain * (envelope * 0.3 * voice + noise * noise_values(count, seed))).astype(np.float32)
+
+
+def command_signal_fixtures(caramel, output: Path) -> None:
+    """Write the values of the filters, the loudness meter, the mastering, and the scores for computed signals."""
+    import numpy as np
+    import pyloudnorm
+    import scipy
+    from scipy import ndimage, signal
+
+    rate = caramel.SAMPLE_RATE
+
+    def numbers(values):
+        return [float(value) for value in values]
+
+    def sampled(values, step):
+        return numbers(np.asarray(values)[::step])
+
+    voice = synthetic_voice(rate, 140.0, 1, 1.0)
+    impulse = np.zeros(256)
+    impulse[0] = 1.0
+    filters = []
+    for kind, order, edges in (("highpass", 2, [72.0]), ("bandpass", 3, [80.0, 3400.0]), ("bandpass", 3, [150.0, 3400.0])):
+        sos = signal.butter(order, edges if len(edges) > 1 else edges[0], btype=kind, fs=rate, output="sos")
+        filters.append({
+            "kind": kind,
+            "order": order,
+            "edges": edges,
+            "impulse": numbers(signal.sosfilt(sos, impulse)),
+            "voice": sampled(signal.sosfilt(sos, voice), 997),
+        })
+
+    data = noise_values(37, 5)
+    percentiles = {
+        "seed": 5,
+        "count": 37,
+        "q": [0, 25, 35, 50, 75, 90, 100],
+        "values": numbers(np.percentile(data, [0, 25, 35, 50, 75, 90, 100])),
+        "median_of_even": float(np.median(data[:36])),
+    }
+
+    trim = np.minimum(0.0, noise_values(120, 9) * 6.0 + 1.0)
+    held = ndimage.minimum_filter1d(trim, 45, origin=10, mode="nearest")
+    smooth = ndimage.gaussian_filter1d(held, 4, truncate=2.5, mode="nearest")
+    limiter = {"seed": 9, "count": 120, "held": numbers(held), "smooth": numbers(smooth)}
+
+    signals = [
+        {"name": "voice", "count": rate * 2, "pitch": 140.0, "seed": 1, "gain": 1.0},
+        {"name": "loud", "count": rate * 2, "pitch": 110.0, "seed": 2, "gain": 3.0},
+        {"name": "quiet", "count": rate * 2, "pitch": 200.0, "seed": 3, "gain": 0.01},
+        {"name": "very quiet", "count": rate, "pitch": 200.0, "seed": 4, "gain": 0.002},
+        {"name": "silent", "count": rate, "pitch": 200.0, "seed": 5, "gain": 0.0005},
+        {"name": "short", "count": rate // 5, "pitch": 160.0, "seed": 6, "gain": 1.0},
+        {"name": "block", "count": round(rate * 0.4), "pitch": 160.0, "seed": 7, "gain": 0.5},
+        {"name": "peaks", "count": rate * 3, "pitch": 90.0, "seed": 8, "gain": 6.0},
+    ]
+    loudness, masters = [], []
+    for item in signals:
+        samples = synthetic_voice(item["count"], item["pitch"], item["seed"], item["gain"])
+        padded = np.pad(samples.astype(np.float64), (0, max(0, round(rate * 0.4) - len(samples))))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            level = float(pyloudnorm.Meter(rate).integrated_loudness(padded))
+        loudness.append({**item, "lufs": level if math.isfinite(level) else None})
+        mastered, before = master_audio(caramel, samples)
+        out_padded = np.pad(mastered.astype(np.float64), (0, max(0, round(rate * 0.4) - len(mastered))))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            after = float(pyloudnorm.Meter(rate).integrated_loudness(out_padded))
+        masters.append({
+            **item,
+            "before": before,
+            "after": after if math.isfinite(after) else None,
+            "peak": float(np.max(np.abs(mastered))),
+            "step": 479,
+            "samples": sampled(mastered, 479),
+        })
+
+    # Sets of takes. A take is latent frames, samples, and whether the model stopped by itself.
+    def take(count, pitch, seed, gain, noise, floor, stopped, latent_seed):
+        latents = (noise_values(64 * 40, latent_seed) * 2.0).reshape(1, 40, 64).astype(np.float32)
+        return {
+            "count": count, "pitch": pitch, "seed": seed, "gain": gain, "noise": noise, "floor": floor,
+            "stopped": stopped, "latent_seed": latent_seed,
+        }, (latents, synthetic_voice(count, pitch, seed, gain, noise, floor), stopped)
+
+    sets = [
+        [
+            take(rate * 2, 140.0, 11, 0.5, 0.01, 0.02, True, 21),
+            take(rate * 2 + 4800, 70.0, 12, 0.5, 0.01, 0.02, True, 22),
+            take(rate * 2 - 2400, 180.0, 13, 0.5, 0.2, 0.3, True, 23),
+            take(rate * 3, 150.0, 14, 0.5, 0.01, 0.02, False, 24),
+        ],
+        [
+            take(rate, 220.0, 15, 0.3, 0.05, 0.1, False, 25),
+            take(rate + 9600, 95.0, 16, 0.6, 0.01, 0.02, False, 26),
+            take(rate, 120.0, 17, 0.004, 0.01, 0.02, True, 27),
+        ],
+        [take(rate, 130.0, 18, 0.5, 0.01, 0.02, True, 28), take(rate, 131.0, 19, 0.5, 0.01, 0.02, True, 29)],
+    ]
+    reference = (noise_values(64, 31) + 0.2).astype(np.float32)
+    scores = []
+    for candidates in sets:
+        result = score_candidates(caramel, [candidate for _, candidate in candidates], reference)
+        scores.append({"takes": [settings for settings, _ in candidates], **result})
+
+    write_json(output / "signal-fixtures.json", {
+        "scipy": scipy.__version__,
+        "numpy": np.__version__,
+        "pyloudnorm": importlib.metadata.version("pyloudnorm"),
+        "filters": filters,
+        "percentiles": percentiles,
+        "limiter": limiter,
+        "loudness": loudness,
+        "masters": masters,
+        "reference_seed": 31,
+        "scores": scores,
+    })
 
 
 def load_caramel(source: Path):
@@ -269,6 +530,8 @@ def command_fixtures(arguments) -> None:
         "voices": safetensors_header(weights / "voices.safetensors"),
     })
 
+    command_signal_fixtures(caramel, output)
+
 
 def command_dump(arguments) -> None:
     import mlx.core as mx
@@ -371,6 +634,34 @@ def command_dump(arguments) -> None:
         })
         print(f"{case['name']}: {len(ids)} tokens, {len(patches)} patches, {len(stream_audio)} samples")
 
+    # Runs with four takes, as `CaramelEngine.generate` makes them, chooses one, and masters it.
+    take_cases = []
+    for case in TAKE_CASES:
+        text, voice, tone, steps, seed = case["text"], case["voice"], case["tone"], case["steps"], case["seed"]
+        raw = engine._patches_batch(text, voice, seed, steps, tone, schedule, 4)
+        tensors, decoded = {}, []
+        for index, (patches_mx, stopped) in enumerate(raw):
+            wav = engine.vocoder.decode(patches_mx)
+            decoded.append((np.array(patches_mx.astype(mx.float32), dtype=np.float32), wav, stopped))
+            tensors[f"take.{index}.patches"] = float32(patches_mx)
+            tensors[f"take.{index}.audio"] = mx.array(wav)
+        reference = engine.voices[voice]["vec"]
+        result = score_candidates(caramel, decoded, reference)
+        mastered, before = master_audio(caramel, decoded[result["best"]][1])
+        tensors["mastered"] = mx.array(mastered)
+        mx.eval(*tensors.values())
+        mx.save_safetensors(str(output / f"{case['name']}.safetensors"), tensors)
+        prompt = f"({caramel.STYLES[tone]}){text}" if caramel.STYLES[tone] else text
+        take_cases.append({
+            **case,
+            "ids": engine.tokenizer.encode(prompt) + [caramel.AUDIO_START_ID],
+            "patch_counts": [int(patches.shape[1]) // engine.patch_size for patches, _, _ in decoded],
+            "stopped": [bool(stopped) for _, _, stopped in decoded],
+            "loudness_before": before,
+            **result,
+        })
+        print(f"{case['name']}: takes of {take_cases[-1]['patch_counts']} patches, best {result['best']}")
+
     write_json(output / "cases.json", {
         "revision": "c9d3330b16626cbbf49339387c67386326aed792",
         "mlx": mx.__version__,
@@ -378,6 +669,7 @@ def command_dump(arguments) -> None:
         "numpy": np.__version__,
         "substituted_modules": SUBSTITUTED_MODULES,
         "cases": cases,
+        "take_cases": take_cases,
     })
 
 

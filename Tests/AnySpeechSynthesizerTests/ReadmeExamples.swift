@@ -170,6 +170,12 @@ private func readmeCustomModel() {
         try await synthesizer.speak("I can't believe you remembered.", options: options)
     }
 
+    private func readmeCaramelTakes(synthesizer: SpeechSynthesizer) async throws {
+        var options = SynthesisOptions()
+        options[custom: CaramelSpeechSynthesisModel.self] = .init(takes: 2)
+        try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav"), options: options)
+    }
+
     private func readmeCaramelPauses(synthesizer: SpeechSynthesizer) async throws {
         try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
     }

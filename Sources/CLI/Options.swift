@@ -54,6 +54,16 @@ struct ModelOptions: ParsableArguments {
         )
         var steps: Int?
 
+        @Option(
+            help: ArgumentHelp(
+                """
+                The takes of the caramel model for each run of a file, from 1 through 4. \
+                The model keeps the take that scores best. The default is 4. Playback has one take.
+                """
+            )
+        )
+        var takes: Int?
+
         static var toneNames: [String] { CaramelSpeechSynthesisModel.Tone.allCases.map(\.name) }
 
         func validate() throws {
@@ -66,11 +76,12 @@ struct ModelOptions: ParsableArguments {
 
         /// Sets the options of the caramel model. A model reads only its own custom options.
         func apply(to options: inout SynthesisOptions) {
-            guard tone != nil || seed != nil || steps != nil else { return }
+            guard tone != nil || seed != nil || steps != nil || takes != nil else { return }
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
                 tone: tone.flatMap { CaramelSpeechSynthesisModel.Tone(named: $0) },
                 seed: seed,
-                steps: steps
+                steps: steps,
+                takes: takes
             )
         }
     }

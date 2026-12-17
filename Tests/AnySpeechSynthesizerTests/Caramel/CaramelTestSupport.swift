@@ -336,6 +336,7 @@
                     let shape = [layers, 1, backbone.keyValueHeadCount, length, backbone.headSize]
                     voiceArrays["\(voice).\(name)"] = random("\(voice).\(name)", shape)
                 }
+                voiceArrays["\(voice).vec"] = random("\(voice).vec", [configuration.featureSize])
             }
             let voiceWeights = CaramelWeights(voiceArrays, dtype: .float32, file: "the test")
             var voices: [String: CaramelVoice] = [:]
