@@ -13,7 +13,8 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 
 The default `SystemSpeechSynthesisModel` uses Apple's built-in `AVSpeechSynthesizer`
 and needs no download.
-It's the only engine included.
+With the `MLX` trait, `CaramelSpeechSynthesisModel` runs
+[Caramel-2](https://huggingface.co/naklecha/caramel-2) on a Mac with Apple silicon.
 Switch engines by passing another `SpeechSynthesisModel` to `SpeechSynthesizer`.
 Synthesis calls stay the same.
 
@@ -25,6 +26,10 @@ turns speech into text.
 - Swift 6.3 or later, with Xcode 26.4 or later
 - macOS 26 or later, or iOS 26 or later
 
+The Caramel-2 model supports macOS on Apple silicon.
+Install the Metal toolchain with `xcodebuild -downloadComponent MetalToolchain`.
+Command-line builds need SwiftPM support for MLX's Metal shaders.
+
 ## Installation
 
 Until the first release, specify a branch in your `Package.swift`.
@@ -33,7 +38,14 @@ Until the first release, specify a branch in your `Package.swift`.
 .package(url: "https://github.com/mattt/AnySpeechSynthesizer", branch: "main")
 ```
 
-The library has no dependencies.
+With the default traits, the library has no dependencies.
+Enable the `MLX` trait to add the Caramel-2 model,
+[MLX Swift](https://github.com/ml-explore/mlx-swift),
+and [swift-huggingface](https://github.com/huggingface/swift-huggingface).
+
+```swift
+.package(url: "https://github.com/mattt/AnySpeechSynthesizer", branch: "main", traits: ["MLX"])
+```
 
 ## Usage
 
@@ -238,7 +250,8 @@ try await synthesizer.speak(.ssml("<speak>One <break time=\"500ms\"/> two.</spea
 ```
 
 `capabilities.markup` lists supported formats.
-Models can supplement `plain` and `ssml` with custom syntax, such as pause tags.
+Models can supplement `plain` and `ssml` with custom syntax,
+such as the [pause tags of Caramel-2](#text-and-pauses).
 Unsupported formats cause an `unsupportedMarkup` error.
 Text in an unsupported format is never spoken, with or without its markup.
 Plain text has no markup: models don't obey tags in it,
@@ -259,6 +272,17 @@ guard synthesizer.isAvailable else { return }
 The system model needs no files, so `assetInstallationRequest()` returns `nil`.
 Synthesis never downloads files.
 Missing files cause a `missingAssets` error.
+
+`CaramelSpeechSynthesisModel` downloads and verifies five files (2.4 GB) on request.
+
+```swift
+let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+if let request = try await synthesizer.assetInstallationRequest() {
+    print("Downloading \(request.progress.totalUnitCount) bytes")
+    try await request.downloadAndInstall()
+}
+try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")
+```
 
 ### Errors
 
@@ -295,6 +319,17 @@ If the first argument names a subcommand, `speak` runs it.
 To say the name, use `swift run speak synthesize "status"`.
 SIGINT and SIGTERM cancel even while `speak` waits for standard input.
 
+With `MLX` enabled, `prepare` verifies the Caramel-2 files in the Hugging Face cache,
+downloading them (2.4 GB) if needed.
+
+```console
+$ swift run --traits MLX speak prepare --model caramel
+$ swift run --traits MLX speak "Hello, world." --model caramel
+$ swift run --traits MLX speak voices --model caramel
+$ swift run --traits MLX speak status --model caramel
+```
+
+Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
 ## Models
@@ -364,6 +399,150 @@ The model buffers unread audio (88 kB per second at 22.05 kHz).
 **Cancellation.** `AVSpeechSynthesizer` can't stop a write.
 Canceling releases the synthesizer, stopping delivery.
 System cancellation also throws `CancellationError` without a partial result.
+
+### Caramel-2
+
+`CaramelSpeechSynthesisModel` is a Swift port of
+[Caramel-2](https://huggingface.co/naklecha/caramel-2) by Cloudy,
+a text-to-speech model with 1.1 billion parameters that is distilled from VoxCPM2 by OpenBMB.
+It runs with MLX on a Mac with Apple silicon, and it speaks English.
+The port is of revision `c9d3330b16626cbbf49339387c67386326aed792`.
+
+| | |
+| --- | --- |
+| Audio | Mono at 48 kHz, in pieces of 320 ms |
+| Voices | `caramel-2-female` (the default) and `caramel-2-male` |
+| Markup | Plain text, and text with pause tags |
+| Rate and pitch | One speed and one pitch; the model ignores `rate` and `pitch` |
+| Word timing | None |
+
+#### Install the model
+
+The model uses five files (2,390,171,130 bytes)
+from [`naklecha/caramel-2`](https://huggingface.co/naklecha/caramel-2).
+`assetInstallationRequest()` returns a request, or `nil` if the model is ready.
+It throws if the hardware cannot run the model.
+Call `downloadAndInstall()` to fetch the pinned revision,
+verify the size and SHA-256 digest of each file, and record verification.
+The request's progress counts bytes of all five files.
+It verifies existing cached files without downloading them again.
+
+Other tools can share the Hugging Face cache.
+Set `HF_HUB_CACHE` to choose the cache directory.
+Otherwise, the package uses `hub` under `HF_HOME` if set,
+or `~/.cache/huggingface/hub`.
+Without either variable, a sandboxed app uses
+`Application Support/AnySpeechSynthesizer/HuggingFace/hub` in its container,
+which the package excludes from backups.
+Besides App Sandbox, only downloading requires an entitlement for outgoing network connections.
+
+#### Tones
+
+A tone is a description that the model reads before the text.
+The package has the six tones of Cloudy's code:
+`normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`.
+
+```swift
+var options = SynthesisOptions()
+options[custom: CaramelSpeechSynthesisModel.self] = .init(tone: .happy)
+try await synthesizer.speak("I can't believe you remembered.", options: options)
+```
+
+`Tone(description:)` takes your own description in English.
+Cloudy states results for the six tones only.
+The custom options also set the `seed` of the noise and the number of sampling `steps`.
+The same text, voice, tone, steps, and seed give the same speech on one machine.
+
+#### Text and pauses
+
+The model reads text as it is written.
+Write numbers and abbreviations as words: in tests, it read "3.50 dollars" and "1998" wrong.
+It makes more mistakes in long text, so the model speaks one sentence in each run.
+Intonation doesn't carry across sentences.
+
+With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
+request a short, medium, or long pause.
+The model treats a tag as a hint, not as a length in milliseconds.
+
+```swift
+try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
+```
+
+#### Streaming
+
+The model makes each piece of audio when the synthesizer asks for it.
+A stream or playback uses 7 sampling steps for each piece,
+and a file or a single value uses 16, as `stream` and `generate` do in Cloudy's code.
+Cancellation takes effect after the patch in progress, which is 160 ms of audio.
+The model runs one request at a time; a second request waits for the first.
+
+#### What this version does not do
+
+Cloudy's `generate` makes four takes of a text, keeps the take that scores best,
+and masters its loudness.
+This version makes one take and returns it at the vocoder's own level, as Cloudy's `stream` does.
+It doesn't expand numbers, clone voices, or report word timing,
+and it doesn't run on iOS.
+
+#### Performance and memory
+
+These measurements used release builds with MLX Swift 0.33.1
+on an M4 Max with 36 GB of memory running macOS 27.0.1, on 2026-12-16.
+Model files were in the system's file cache.
+
+| | 7 steps | 16 steps |
+| --- | --- | --- |
+| Time to the first audio of a stream | 0.15 to 0.75 s | 0.45 to 0.48 s |
+| Time for 1 s of audio | 0.56 to 0.81 s | 1.31 to 1.37 s |
+| Time for one patch (160 ms of audio) | 0.06 to 0.10 s | 0.18 to 0.20 s |
+
+With 16 steps, the model is slower than real time on this Mac.
+With 7 steps, the first two streams of a process were slower, at up to 1.5 s for 1 s of audio.
+The first stream of a process also loads the weights, which took 0.6 to 1.8 s,
+and its first audio came after 0.5 to 1.6 s.
+Cloudy's Python code took 0.64 to 0.68 s for 1 s of audio with 7 steps on the same Mac.
+
+The loaded weights use 2.3 GB.
+Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.1 GB.
+Runs share the loaded weights, which stay loaded for 30 seconds after the last run.
+While the weights are loaded, the package limits MLX's process-wide cache of freed GPU buffers
+to 256 MiB, as Cloudy's code does, unless the limit is already lower.
+It restores the previous limit afterward unless the app has set another one.
+
+#### Parity with Cloudy's code
+
+`mise run test:parity` compares the port with tensors from `caramel.py` for four runs.
+The model's arithmetic is in bfloat16, where one unit in the last place is up to 0.8% of a value.
+
+| Stage | Limit | Measured |
+| --- | --- | --- |
+| Tokens, sizes of the run, and noise of a seed | Equal | Equal |
+| Vocoder in float32, from Python's patches | 0.0001 | 0 |
+| Hidden states after the text, and each sampling step from Python's state | 2% of the peak | 0 to 0.6% |
+| First patch of a whole run | 5% of the peak | 0 to 4.1% |
+| Number of patches of a whole run | Equal | Equal |
+| Audio of a whole run: log-spectral distance | 3 dB | 0.11 to 0.90 dB |
+| Audio of a whole run: level | 2 dB | 0.03 to 1.05 dB |
+
+The first three stages have limits near one rounding step, because they start from Python's own values.
+In a whole run, each patch is an input of the next, so a rounding difference grows:
+later patches of the port and of Python differ as two takes of one text do.
+For that reason, the whole run has limits on what a listener hears,
+the length and the spectrum and level of the audio, and no limit on each patch.
+
+A recognizer transcribed 10 sentences (144 words) from each implementation and voice,
+with `hear --backend apple` on 2026-12-16.
+With numerals and contractions counted as their words, the word error rate was
+2.8 to 4.2% for the port and 2.1 to 4.9% for Cloudy's `stream`.
+Most errors were the same words in both, such as "quit" for "quick".
+
+#### License
+
+Caramel-2's code and weights are under the Apache License, Version 2.0.
+Show the model's `attribution` in your app's acknowledgments.
+The package downloads the weights and doesn't contain them.
+An app that bundles the weights or hosts a copy distributes them,
+and must include Caramel-2's `LICENSE` and `NOTICE` files.
 
 ### Custom models
 
@@ -442,27 +621,37 @@ Provide any credits in `attribution`.
   and an abbreviation with a period can end a run early.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
+- Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
+  It makes one take of each sentence, without the loudness mastering of Cloudy's `generate`.
+  The package's tests run it with MLX Swift 0.33.1 only.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.
 - Tests check format, duration, and whether the audio is silent.
+  For Caramel-2, a recognizer also transcribed the speech.
   Nobody has checked sound quality by ear.
 
-[MLX](https://github.com/ml-explore/mlx-swift) models that run downloaded weights
-on the device and a model for hosted services are planned.
+A model for hosted services is planned.
 
 ## Development
 
 The [mise](https://mise.jdx.dev/) tasks use Swift from the selected Xcode.
+MLX tasks require Apple silicon and the Metal toolchain.
 
 | Task | Description |
 | --- | --- |
 | `mise run setup` | Resolve package dependencies. |
 | `mise run build` | Build the library and the `speak` command. |
 | `mise run build:ios` | Compile the library for iOS. |
+| `mise run build:mlx` | Build the library and `speak` with the `MLX` trait. |
 | `mise run test` | Run the tests, which use the system's voices and need no download, network, or audio file. |
+| `mise run test:mlx` | Run the tests with the `MLX` trait and its GPU tests, without a download. |
+| `mise run test:parity` | Compare the Caramel-2 port with tensors from Cloudy's Python code. Needs the files from `prepare:caramel`, and runs `reference:caramel`. |
+| `mise run reference:caramel` | Run Cloudy's Python code and write reference tensors into `.build/caramel-parity`, which Git ignores. Downloads the code (60 KB) and its Python packages (about 380 MB) into a temporary directory, unless the tensors are current. Needs [uv](https://docs.astral.sh/uv/). |
+| `mise run prepare:caramel` | Download and verify the files of Caramel-2 (2.4 GB). |
 | `mise run lint` | Check the formatting of the Swift sources. |
 | `mise run format` | Format the Swift sources in place. |
 
 ## License
 
 AnySpeechSynthesizer is available under the [Apache License, Version 2.0](LICENSE).
+The Caramel-2 model is a port of Cloudy's code; see [NOTICE](NOTICE).

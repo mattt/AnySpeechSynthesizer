@@ -53,9 +53,12 @@ Synthesis never downloads files.
 
 ### Engines
 
-Only the system model is included.
-The model protocol also supports hosted services
-and on-device models with downloaded weights.
+The system model is always included.
+With the `MLX` package trait, `CaramelSpeechSynthesisModel` runs Caramel-2 on a Mac with Apple silicon,
+after an app installs its files (2.4 GB).
+It makes one take of each sentence and streams it;
+it doesn't have the four takes and the loudness mastering of Caramel-2's own code.
+The model protocol also supports hosted services.
 The synthesizer pulls audio from a ``SpeechSynthesisExecutor``,
 so the executor can generate just what you request.
 
