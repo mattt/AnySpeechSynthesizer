@@ -24,10 +24,13 @@ public struct SynthesizedAudio: Sendable, Equatable {
     /// and each later piece starts where the piece before it ends.
     public let framePosition: AVAudioFramePosition
 
-    /// The words whose starts are in this piece, or `nil` when the model gives no word markers.
+    /// The words whose starts are in this piece, or `nil` when the model has given no word markers.
     ///
     /// A model that gives markers gives an array for every piece,
     /// which is empty for a piece in which no word starts.
+    /// A model that learns during the speech whether its engine reports markers, as the system model does,
+    /// gives `nil` until the engine has reported the first one.
+    /// So `nil` for every piece, or for the one value of all the speech, means that the speech has no markers.
     /// The markers are in the order in which the model reported them.
     /// Each marker is in the piece that has its frame.
     /// A marker that the model reports late is in a later piece,

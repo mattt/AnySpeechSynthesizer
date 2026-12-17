@@ -107,7 +107,7 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
     }
 
     func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
-        let markers = queue.takeMarkers()
+        guard let markers = queue.takeMarkers() else { return nil }
         guard let text else { return markers }
         return markers.map { SpeechSynthesisWordMarker(textRange: text.originalRange(of: $0.textRange), time: $0.time) }
     }
@@ -154,6 +154,8 @@ final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
         var partFormat: (sampleRate: Double, bytesPerFrame: Int)?
         /// The markers of the current part that arrived before its audio, with their offsets in bytes.
         var early: [(textRange: Range<Int>, byteOffset: Int)] = []
+        /// Whether the system has called the marker callback for this utterance.
+        var hasMarkers = false
         /// The markers that are not taken yet.
         var markers: [SpeechSynthesisWordMarker] = []
         /// The text range of the newest marker.
@@ -257,6 +259,7 @@ final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
     func append(_ markers: [AVSpeechSynthesisMarker]) {
         state.withLock { state in
             guard state.end == nil else { return }
+            state.hasMarkers = true
             for marker in markers where marker.mark == .word && marker.textRange.location != NSNotFound {
                 let range = marker.textRange.location ..< marker.textRange.location + marker.textRange.length
                 guard range != state.newestRange else { continue }
@@ -272,8 +275,13 @@ final class SystemSpeechQueue: NSObject, AVSpeechSynthesizerDelegate, Sendable {
     }
 
     /// Returns the markers that have a time and are not taken yet, and removes them.
-    func takeMarkers() -> [SpeechSynthesisWordMarker] {
+    ///
+    /// - Returns: The markers, or `nil` when the system has not called the marker callback for this utterance.
+    ///   The system does not report markers for every utterance:
+    ///   on macOS 26, some utterances of a test run had none, and later ones with the same voice had them.
+    func takeMarkers() -> [SpeechSynthesisWordMarker]? {
         state.withLock { state in
+            guard state.hasMarkers else { return nil }
             defer { state.markers = [] }
             return state.markers
         }

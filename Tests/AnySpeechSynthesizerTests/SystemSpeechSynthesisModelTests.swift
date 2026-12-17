@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySpeechSynthesizer
@@ -356,11 +357,60 @@ struct SystemSpeechSynthesisModelTests {
         return try #require(voices.first { $0.id.contains("Samantha") } ?? voices.first)
     }
 
+    /// Records a known issue when the system reported no word markers for a speech.
+    ///
+    /// The system does not report markers for every utterance. On macOS 26 runners, the first utterances
+    /// of this suite had none, and later ones with the same voice and text had them.
+    /// The package then gives `nil`, which these tests accept. An empty array is a fault, and it fails a test.
+    ///
+    /// - Returns: `true` when the speech has no markers, so that the test stops.
+    func systemGaveNoMarkers(
+        _ markers: [SynthesizedAudio.WordMarker]?,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) -> Bool {
+        guard markers == nil else { return false }
+        withKnownIssue("The system reported no word markers for this speech.", sourceLocation: sourceLocation) {
+            Issue.record("wordMarkers is nil.", sourceLocation: sourceLocation)
+        }
+        return true
+    }
+
+    /// The markers of all the pieces of a stream, or `nil` when no piece has markers.
+    ///
+    /// The first pieces of a stream can have `nil`: the system can report its first marker after its first audio.
+    func markers(of pieces: [SynthesizedAudio]) -> [SynthesizedAudio.WordMarker]? {
+        pieces.contains { $0.wordMarkers != nil } ? pieces.flatMap { $0.wordMarkers ?? [] } : nil
+    }
+
+    @Test func theSystemReportsItsMarkersBeforeTheEndOfAnUtterance() async throws {
+        // The package reads the markers until the delegate's `didFinish`, and releases the synthesizer then.
+        // This test asks the system directly, and keeps the synthesizer for half a second after the end.
+        let probe = SystemCallbackProbe(text: "One two three.", voiceIdentifier: try await englishVoice().id)
+        try await TestAudio.wait(for: .seconds(30)) { probe.counts.isFinished }
+        try await Task.sleep(for: .milliseconds(500))
+        let counts = probe.counts
+        let system = ProcessInfo.processInfo.operatingSystemVersionString
+        let facts =
+            "\(system): \(counts.bufferCallbacks) buffer callbacks, "
+            + "\(counts.bufferCallbacksOffMainThread) not on the main thread; "
+            + "\(counts.markerCallbacks) marker callbacks, \(counts.markerCallbacksOffMainThread) not on the main thread; "
+            + "\(counts.wordMarkers) word markers before the end and \(counts.lateWordMarkers) after it."
+        #expect(counts.isFinished, "\(facts)")
+        // A marker after the end is one that the package does not return. That is a fault of the package.
+        #expect(counts.lateWordMarkers == 0, "\(facts)")
+        withKnownIssue("The system reported no word markers. \(facts)") {
+            #expect(counts.wordMarkers + counts.lateWordMarkers > 0)
+        } when: {
+            counts.wordMarkers + counts.lateWordMarkers == 0
+        }
+    }
+
     @Test(arguments: ["Cafe\u{301} one two.", "Caf\u{E9} one two.", "Cafe\u{301}\u{1F600} one two. Cafe\u{301}."])
     func markersNameTheWordsOfATextWithACombiningMark(text: String) async throws {
         let voice = try await englishVoice()
         // The ranges are in the text as the caller wrote it, for both spellings of the accent.
         let plain = try await synthesizer.synthesize(text, voice: voice)
+        guard !systemGaveNoMarkers(plain.wordMarkers) else { return }
         let found = try words(of: plain, in: text)
         #expect(!found.contains("?"), "\(found)")
         #expect(found.first?.hasPrefix("Caf\u{E9}") == true, "\(found)")
@@ -370,6 +420,7 @@ struct SystemSpeechSynthesisModelTests {
         // The same holds for SSML, where the ranges are in the source,
         let source = "<speak>\(text)</speak>"
         let ssml = try await synthesizer.synthesize(.ssml(source), voice: voice)
+        guard !systemGaveNoMarkers(ssml.wordMarkers) else { return }
         #expect(try words(of: ssml, in: source) == found)
 
         // and for a text in pieces whose accent arrives alone, at another sample rate.
@@ -383,11 +434,11 @@ struct SystemSpeechSynthesisModelTests {
         let pieces = try await TestAudio.collect(
             synthesizer.streamSynthesis(of: stream, voice: voice, options: SynthesisOptions(sampleRate: 48_000))
         )
-        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        guard !systemGaveNoMarkers(markers(of: pieces)) else { return }
         let whole = SynthesizedAudio(
             samples: try #require(pieces.first?.samples),
             framePosition: 0,
-            wordMarkers: markers
+            wordMarkers: markers(of: pieces)
         )
         #expect(try words(of: whole, in: text) == found)
     }
@@ -403,6 +454,7 @@ struct SystemSpeechSynthesisModelTests {
     @Test func aKnownTextHasAMarkerForEachWord() async throws {
         let text = "One two three."
         let audio = try await synthesizer.synthesize(text, voice: try await englishVoice())
+        guard !systemGaveNoMarkers(audio.wordMarkers) else { return }
         let markers = try #require(audio.wordMarkers)
         #expect(try words(of: audio, in: text) == ["One", "two", "three"])
         let positions = markers.map(\.framePosition)
@@ -430,6 +482,7 @@ struct SystemSpeechSynthesisModelTests {
             voice: voice,
             options: SynthesisOptions(sampleRate: 48_000)
         )
+        guard !systemGaveNoMarkers(native.wordMarkers), !systemGaveNoMarkers(resampled.wordMarkers) else { return }
         let nativeSeconds = try #require(native.wordMarkers).map {
             Double($0.framePosition) / native.samples.sampleRate
         }
@@ -447,7 +500,7 @@ struct SystemSpeechSynthesisModelTests {
         let voice = try await englishVoice()
         let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text, voice: voice))
         #expect(pieces.count > 1)
-        #expect(pieces.allSatisfy { $0.wordMarkers != nil })
+        guard !systemGaveNoMarkers(markers(of: pieces)) else { return }
         let markers = pieces.flatMap { $0.wordMarkers ?? [] }
         #expect(markers.count == 60, "\(markers.count)")
         let positions = markers.map(\.framePosition)
@@ -478,6 +531,7 @@ struct SystemSpeechSynthesisModelTests {
             "<speak><voice name=\"\(first.id)\">One two three.</voice>"
             + "<voice name=\"\(second.id)\">Four five six.</voice></speak>"
         let audio = try await synthesizer.synthesize(.ssml(source))
+        guard !systemGaveNoMarkers(audio.wordMarkers) else { return }
         // The ranges are in the SSML source.
         #expect(try words(of: audio, in: source) == ["One", "two", "three", "Four", "five", "six"])
         let positions = try #require(audio.wordMarkers).map(\.framePosition)
@@ -493,6 +547,7 @@ struct SystemSpeechSynthesisModelTests {
             .ssml("<speak><voice name=\"\(second.id)\">Four five six.</voice></speak>"),
             options: SynthesisOptions(sampleRate: audio.samples.sampleRate)
         )
+        guard !systemGaveNoMarkers(secondPart.wordMarkers) else { return }
         let alone = try #require(secondPart.wordMarkers).map(\.framePosition)
         #expect(alone.count == 3)
         let tolerance = AVAudioFramePosition(0.2 * audio.samples.sampleRate)
@@ -519,21 +574,17 @@ struct SystemSpeechSynthesisModelTests {
             position += AVAudioFramePosition(piece.samples.frameCount)
             if piece.framePosition > 0 { samples.append(piece.samples) }
         }
-        let whole = SynthesizedAudio(
-            samples: samples,
-            framePosition: 0,
-            wordMarkers: pieces.flatMap { $0.wordMarkers ?? [] }
-        )
-        expectSpeech(whole)
-        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "three", "Four", "five", "six"])
-        let positions = try #require(whole.wordMarkers).map(\.framePosition)
-        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "\(positions)")
-        #expect(positions.last.map { $0 < position } == true)
-
         // The speech is the two sentences, one after the other.
         let first = try await synthesizer.synthesize("One two three. ", voice: voice)
         let second = try await synthesizer.synthesize("Four five six.", voice: voice)
         #expect(samples.frameCount == first.samples.frameCount + second.samples.frameCount)
+        let whole = SynthesizedAudio(samples: samples, framePosition: 0, wordMarkers: markers(of: pieces))
+        expectSpeech(whole)
+        guard !systemGaveNoMarkers(whole.wordMarkers), !systemGaveNoMarkers(second.wordMarkers) else { return }
+        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "three", "Four", "five", "six"])
+        let positions = try #require(whole.wordMarkers).map(\.framePosition)
+        #expect(zip(positions, positions.dropFirst()).allSatisfy { $0 < $1 }, "\(positions)")
+        #expect(positions.last.map { $0 < position } == true)
         // The fourth word is where it is in the second sentence alone, after the first sentence.
         let alone = try #require(second.wordMarkers?.first?.framePosition)
         #expect(positions.dropFirst(3).first == AVAudioFramePosition(first.samples.frameCount) + alone)
@@ -547,18 +598,19 @@ struct SystemSpeechSynthesisModelTests {
         }
         let voice = try await englishVoice()
         let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text, voice: voice))
-        let whole = SynthesizedAudio(
-            samples: try #require(pieces.first?.samples),
-            framePosition: 0,
-            wordMarkers: pieces.flatMap { $0.wordMarkers ?? [] }
-        )
-        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "Three", "four"])
         // The speech has no audio for the emoji: it is as long as the two sentences.
         let first = try await synthesizer.synthesize("One two. ", voice: voice)
         let second = try await synthesizer.synthesize("Three four.", voice: voice)
         #expect(
             pieces.reduce(0) { $0 + $1.samples.frameCount } == first.samples.frameCount + second.samples.frameCount
         )
+        let whole = SynthesizedAudio(
+            samples: try #require(pieces.first?.samples),
+            framePosition: 0,
+            wordMarkers: markers(of: pieces)
+        )
+        guard !systemGaveNoMarkers(whole.wordMarkers) else { return }
+        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "Three", "four"])
     }
 
     @Test func aDirectCallChecksTheRequestAsTheSynthesizerDoes() async throws {
@@ -828,6 +880,40 @@ struct SystemSpeechQueueTests {
         #expect(values == (0 ..< 5_000).map { Float($0) })
     }
 
+    @Test func aSpeechForWhichTheSystemReportsNoMarkersHasNone() async throws {
+        // The system does not report markers for every utterance. The speech then has `nil`, not an empty array.
+        let executor = SystemSpeechExecutor(utterance: nil)
+        executor.queue.append(try TestAudio.buffer([0.1, 0.2], sampleRate: 10_000))
+        executor.queue.append(try TestAudio.buffer([0.3], sampleRate: 10_000))
+        executor.queue.close(with: .finished)
+        let synthesizer = SpeechSynthesizer(model: ExecutorModel(executor: executor))
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "One two."))
+        #expect(pieces.flatMap { $0.samples.channels[0] } == [0.1, 0.2, 0.3])
+        #expect(pieces.allSatisfy { $0.wordMarkers == nil })
+    }
+
+    @Test func aSpeechHasMarkersFromTheSystemsFirstReportOn() async throws {
+        let executor = SystemSpeechExecutor(utterance: nil)
+        var iterator = SpeechSynthesizer(model: ExecutorModel(executor: executor))
+            .streamSynthesis(of: "One two.").makeAsyncIterator()
+        executor.queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 100), sampleRate: 10_000))
+        // No marker has arrived, so the first piece does not wait and has none.
+        let first = try #require(try await iterator.next())
+        #expect(first.wordMarkers == nil)
+        executor.queue.append([
+            AVSpeechSynthesisMarker(
+                markerType: .word,
+                forTextRange: NSRange(location: 4, length: 3),
+                atByteSampleOffset: 600
+            )
+        ])
+        executor.queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 100), sampleRate: 10_000))
+        executor.queue.close(with: .finished)
+        let second = try #require(try await iterator.next())
+        #expect(second.wordMarkers == [SynthesizedAudio.WordMarker(textRange: 4 ..< 7, framePosition: 150)])
+        #expect(try await iterator.next() == nil)
+    }
+
     @Test func theQueueCountsAMarkersOffsetFromTheStartOfItsPart() async throws {
         func marker(_ location: Int, _ length: Int, bytes: Int, _ mark: AVSpeechSynthesisMarker.Mark = .word)
             -> AVSpeechSynthesisMarker
@@ -839,6 +925,8 @@ struct SystemSpeechQueueTests {
             )
         }
         let queue = SystemSpeechQueue()
+        // Before the system's first call with markers, the queue has none to give, which is not an empty array.
+        #expect(queue.takeMarkers() == nil)
         // A marker at the start needs no audio. A later marker waits for the rate of its part.
         queue.append([marker(0, 3, bytes: 0), marker(4, 3, bytes: 400)])
         #expect(queue.takeMarkers() == [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0)])
@@ -850,7 +938,7 @@ struct SystemSpeechQueueTests {
         // A buffer with no frames ends the part. The next part's offsets start from 0, at its own rate.
         queue.append(try TestAudio.buffer([], sampleRate: 10_000))
         queue.append([marker(14, 4, bytes: 800)])
-        #expect(queue.takeMarkers().isEmpty)
+        #expect(queue.takeMarkers() == [])
         queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 2_000), sampleRate: 20_000))
         queue.append([marker(19, 3, bytes: 4_000)])
         #expect(
@@ -867,7 +955,7 @@ struct SystemSpeechQueueTests {
         queue.append(try TestAudio.buffer([], sampleRate: 10_000))
         queue.append([marker(26, 2, bytes: 40)])
         queue.close(with: .finished)
-        let last = queue.takeMarkers()
+        let last = try #require(queue.takeMarkers())
         #expect(last.map(\.textRange) == [26 ..< 28])
         #expect(last.first.map { abs($0.time - 0.3) < 1e-9 } == true)
     }
@@ -920,5 +1008,63 @@ struct SystemSpeechQueueTests {
         }
         // The cancelled reader took the audio. Another reader gets the normal end, and not a cancellation.
         #expect(try await executor.queue.next(maximumLength: 100) == nil)
+    }
+}
+
+/// A model that returns an executor that a test controls.
+private struct ExecutorModel: SpeechSynthesisModel {
+    let executor: SystemSpeechExecutor
+
+    var availability: Availability<Never> { .available }
+
+    func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+        executor
+    }
+}
+
+/// Speaks one text with an `AVSpeechSynthesizer` and counts the system's callbacks, also after the end.
+private final class SystemCallbackProbe: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    struct Counts {
+        var bufferCallbacks = 0
+        var bufferCallbacksOffMainThread = 0
+        var markerCallbacks = 0
+        var markerCallbacksOffMainThread = 0
+        /// The markers for words that arrived before the delegate's `didFinish`.
+        var wordMarkers = 0
+        /// The markers for words that arrived after the delegate's `didFinish`.
+        var lateWordMarkers = 0
+        var isFinished = false
+    }
+
+    private let state = Mutex(Counts())
+    /// The synthesizer, which lives as long as the probe, so that the system can call back after the end.
+    private let synthesizer = AVSpeechSynthesizer()
+
+    var counts: Counts { state.withLock { $0 } }
+
+    init(text: String, voiceIdentifier: String) {
+        super.init()
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(identifier: voiceIdentifier)
+        synthesizer.delegate = self
+        synthesizer.write(utterance) { [weak self] _ in
+            let isMain = Thread.isMainThread
+            self?.state.withLock { counts in
+                counts.bufferCallbacks += 1
+                if !isMain { counts.bufferCallbacksOffMainThread += 1 }
+            }
+        } toMarkerCallback: { [weak self] markers in
+            let isMain = Thread.isMainThread
+            let words = markers.count { $0.mark == .word }
+            self?.state.withLock { counts in
+                counts.markerCallbacks += 1
+                if !isMain { counts.markerCallbacksOffMainThread += 1 }
+                if counts.isFinished { counts.lateWordMarkers += words } else { counts.wordMarkers += words }
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        state.withLock { $0.isFinished = true }
     }
 }

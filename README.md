@@ -103,6 +103,7 @@ for marker in audio.wordMarkers ?? [] {
 
 `wordMarkers` is `nil` if the model reports no timing,
 and empty if no word starts in that piece of a stream.
+The first pieces of a stream can have `nil` until the model's first report.
 `framePosition` counts frames of the output from the start of the utterance,
 so markers stay correct at any `sampleRate`.
 `textRange` counts UTF-16 code units, and `range(in:)` converts it for a `String`.
@@ -346,7 +347,10 @@ When a text names voices with different sample rates,
 the first voice sets the rate unless you set `sampleRate`.
 The package resamples the rest.
 
-**Word timing.** The system reports a marker for each word.
+**Word timing.** The system reports a marker for each word, but not for every utterance.
+On macOS 26, some utterances in automated tests had no markers,
+while later ones with the same voice and text had them.
+`wordMarkers` is then `nil`, so check for it.
 Some voices include a following period in the word's range, and others don't.
 In SSML with several voices, markers stay on the timeline of the whole utterance.
 
