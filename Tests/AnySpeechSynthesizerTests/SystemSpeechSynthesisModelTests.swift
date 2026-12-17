@@ -248,6 +248,17 @@ struct SystemSpeechSynthesisModelTests {
         }
     }
 
+    @Test func aLanguageWithoutAVoiceIsNoErrorWhenTheRequestHasAVoice() async throws {
+        let options = SynthesisOptions(language: Locale.Language(identifier: "zz"))
+        let voice = try await englishVoice()
+        expectSpeech(try await synthesizer.synthesize(Self.sentence, voice: voice, options: options))
+        // The voice decides: the speech is the voice's, as without the language.
+        let utterance = try SystemSpeechSynthesisModel.utterance(
+            for: SpeechSynthesisRequest(text: SpeechText(Self.sentence), voice: voice, options: options)
+        )
+        #expect(utterance.voice?.identifier == voice.id)
+    }
+
     @Test(arguments: ["", "   \n"])
     func emptyTextIsAnError(text: String) async throws {
         await expectError(.invalidText) {

@@ -36,11 +36,13 @@ public struct SpeechSynthesisError: Error, Sendable, CustomStringConvertible, Lo
             self.description = description
         }
 
-        /// The model does not support a requested option, sample rate, or file type.
+        /// An option has a value that is out of range or not finite, or the package cannot write the file type.
+        ///
+        /// An option that a model cannot apply is not an error: the model ignores it.
         public static let unsupportedConfiguration = Kind("Unsupported configuration")
         /// The model cannot run on this device.
         public static let unavailableModel = Kind("Unavailable model")
-        /// The model has no voice for the requested language.
+        /// The request names a language and no voice, and the model has no voice for the language.
         public static let unsupportedLanguage = Kind("Unsupported language")
         /// The model has no voice with the requested identifier.
         public static let voiceNotFound = Kind("Voice not found")
@@ -100,7 +102,7 @@ public struct SpeechSynthesisError: Error, Sendable, CustomStringConvertible, Lo
 }
 
 extension SpeechSynthesisError {
-    /// The model does not support a requested option, sample rate, or file type.
+    /// An option has a value that is out of range or not finite, or the package cannot write the file type.
     /// - Parameter message: A description of the error.
     public static func unsupportedConfiguration(_ message: String) -> SpeechSynthesisError {
         SpeechSynthesisError(kind: .unsupportedConfiguration, message: message)

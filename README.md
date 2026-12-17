@@ -215,7 +215,9 @@ Check `capabilities` for `rate` and `pitch` support.
 Models ignore options that they can't apply,
 such as a `rate` for a model with one speed or another model's custom options.
 A value out of range causes an `unsupportedConfiguration` error.
-A `language` without a voice causes an `unsupportedLanguage` error.
+Without a `voice`, a `language` that no voice of the model supports
+causes an `unsupportedLanguage` error.
+With a `voice`, the voice decides and `language` causes no error.
 
 Use custom options for model-specific settings.
 
@@ -411,7 +413,9 @@ final class ToneExecutor: SpeechSynthesisExecutor {
 let synthesizer = SpeechSynthesizer(model: ToneModel())
 ```
 
-Your model must reject unknown voice identifiers.
+Your model receives each request unchanged, with option values already checked for range.
+Ignore options that it can't apply, such as `rate` for a model with one speed.
+Reject unknown voice identifiers, and a `language` it has no voice for when the request names no voice.
 If callers can invoke `makeExecutor(for:)` directly, use `request.validate(for:)`.
 
 `delivery` is `incremental` for streaming and playback,

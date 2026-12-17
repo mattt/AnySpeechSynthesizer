@@ -141,7 +141,8 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
     /// - Throws: A ``SpeechSynthesisError`` of the kind
     ///   ``SpeechSynthesisError/Kind/unavailableModel`` when the system has no voice,
     ///   ``SpeechSynthesisError/Kind/voiceNotFound`` for a voice that is not installed,
-    ///   ``SpeechSynthesisError/Kind/unsupportedLanguage`` for a language with no voice,
+    ///   ``SpeechSynthesisError/Kind/unsupportedLanguage`` for a request that has no voice
+    ///   and a language for which no voice is installed,
     ///   ``SpeechSynthesisError/Kind/invalidText`` for SSML that the system cannot read,
     ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for an option that is out of range.
     public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {

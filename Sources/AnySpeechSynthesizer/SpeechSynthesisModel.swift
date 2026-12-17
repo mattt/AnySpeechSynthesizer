@@ -58,10 +58,16 @@ public protocol SpeechSynthesisModel: Sendable {
     /// The synthesizer checks the request with ``SpeechSynthesisRequest/validate(for:)``
     /// before it calls this method:
     /// the text is not empty, the model accepts its markup,
-    /// and the model supports the options that are set.
-    /// The model checks the voice, the language, and its own custom options,
-    /// and it refuses a combination that it cannot apply,
-    /// such as an option that works only for one markup or one delivery.
+    /// and each common option that is set has a value in its range.
+    /// The request then arrives unchanged, also with options that the model cannot apply.
+    ///
+    /// Ignore an option that the model cannot apply:
+    /// a ``SynthesisOptions/rate`` for a model with one speed,
+    /// or an option that works only for one markup or one delivery.
+    /// Throw an error for what is wrong and not only unsupported:
+    /// a voice that the model does not have,
+    /// a language for which the model has no voice when the request has no voice,
+    /// and a custom option with a value out of its range.
     ///
     /// When a request has no voice, the model uses its default voice for ``SynthesisOptions/language``.
     /// When the request has no language either, the model uses its own default voice.
@@ -106,8 +112,10 @@ extension SpeechSynthesisModel where UnavailableReason == Never {
 
 /// The markup and the options that a speech synthesis model supports.
 ///
-/// The synthesizer reads these values before it asks a model for an executor,
-/// and it refuses a request that the model does not support.
+/// The synthesizer reads ``markup`` before it asks a model for an executor,
+/// and it refuses a text with markup that the model does not accept.
+/// ``adjustsRate`` and ``adjustsPitch`` are information for a caller:
+/// a model ignores a rate or a pitch that it cannot apply, and the synthesizer does not refuse the request.
 public struct SpeechSynthesisCapabilities: Sendable, Hashable {
     /// The markup that the model accepts.
     public var markup: Set<SpeechText.Markup>

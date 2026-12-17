@@ -45,7 +45,10 @@ public struct SynthesisOptions: Sendable, Equatable {
 
     /// The language of the text.
     ///
-    /// When a request has no voice, the model uses its default voice for this language.
+    /// When a request has no voice, the model uses its default voice for this language,
+    /// and a language for which the model has no voice is an error of the kind
+    /// ``SpeechSynthesisError/Kind/unsupportedLanguage``.
+    /// When a request has a voice, the voice decides, and the language causes no error.
     /// When this is also `nil`, the model uses its default voice,
     /// which for the system model follows the user's language.
     public var language: Locale.Language?
