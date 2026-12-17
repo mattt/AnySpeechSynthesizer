@@ -224,8 +224,11 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
             utterance.voice = systemVoice
         }
 
-        if let rate { utterance.rate = rate }
-        if let pitch { utterance.pitchMultiplier = pitch }
+        // An SSML utterance keeps its defaults: the system ignores its rate, and the model ignores the options.
+        if request.text.markup == .plain {
+            if let rate { utterance.rate = rate }
+            if let pitch { utterance.pitchMultiplier = pitch }
+        }
         // The package applies the volume, because the utterance's volume is not the same gain for every voice.
         utterance.volume = 1
         return utterance

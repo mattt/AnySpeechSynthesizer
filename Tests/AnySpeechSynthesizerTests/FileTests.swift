@@ -32,6 +32,11 @@ struct FileTests {
         var model = FakeModel()
         // A sample above full scale is limited, and does not wrap to a negative value.
         model.pieces.append(AudioSamples([1.5, -1.5, 1, -1, 0], sampleRate: 24_000))
+        // Three quarters of a level is the next level, and one quarter is not. Truncation gives 0 for all four.
+        let level = Float(1.0 / 32_768)
+        model.pieces.append(
+            AudioSamples([0.75 * level, -0.75 * level, 0.25 * level, -0.25 * level], sampleRate: 24_000)
+        )
         let url = scratch.file("speech.wav")
         try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url)
 
@@ -47,13 +52,25 @@ struct FileTests {
         let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
         #expect((44 ... 4_096).contains(size - 2 * model.samples.count), "\(size)")
 
-        // Each sample is the nearest of 65,536 levels.
-        let file = try TestAudio.read(url)
-        let expected = model.samples.map { min(max($0, -1), 1) }
-        #expect(file.channels[0].count == expected.count)
-        let error = zip(file.channels[0], expected).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
-        #expect(error <= 1.0 / 32_767, "\(error)")
-        #expect(file.channels[0].suffix(5).map { $0.rounded() } == [1, -1, 1, -1, 0])
+        // Each sample is the nearest of 65,536 levels: the error is at most half a level.
+        let integerFile = try AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: false)
+        let buffer = try #require(
+            AVAudioPCMBuffer(
+                pcmFormat: integerFile.processingFormat,
+                frameCapacity: AVAudioFrameCount(integerFile.length)
+            )
+        )
+        try integerFile.read(into: buffer)
+        let codes = Array(
+            UnsafeBufferPointer(start: try #require(buffer.int16ChannelData)[0], count: Int(buffer.frameLength))
+        )
+        #expect(codes.count == model.samples.count)
+        let tone = model.samples.prefix(3_000)
+        let error = zip(codes, tone).reduce(Float(0)) { max($0, abs(Float($1.0) - $1.1 * 32_768)) }
+        #expect(error <= 0.5, "\(error)")
+        // A sample outside full scale has the last level on its side.
+        #expect(codes.dropFirst(3_000).prefix(5) == [32_767, -32_768, 32_767, -32_768, 0])
+        #expect(codes.suffix(4) == [1, -1, 0, 0])
         #expect(try scratch.contents() == ["speech.wav"])
     }
 

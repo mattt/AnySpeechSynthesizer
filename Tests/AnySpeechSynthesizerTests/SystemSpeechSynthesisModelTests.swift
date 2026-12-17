@@ -285,6 +285,12 @@ struct SystemSpeechSynthesisModelTests {
         var customPitch = SynthesisOptions()
         customPitch[custom: SystemSpeechSynthesisModel.self] = .init(pitchMultiplier: 1.5)
         for options in [SynthesisOptions(rate: 2), SynthesisOptions(pitch: 1.5), customRate, customPitch] {
+            // The length does not show a change of pitch, so the utterance's own settings are checked too.
+            let utterance = try SystemSpeechSynthesisModel.utterance(
+                for: SpeechSynthesisRequest(text: text, options: options)
+            )
+            #expect(utterance.rate == AVSpeechUtteranceDefaultSpeechRate)
+            #expect(utterance.pitchMultiplier == 1)
             let audio = try await synthesizer.synthesize(text, options: options)
             expectSpeech(audio)
             // The speech has its normal length, within 5 percent. A rate of 2 gives half the length for plain text.

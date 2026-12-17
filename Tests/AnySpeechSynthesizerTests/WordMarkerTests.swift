@@ -69,10 +69,10 @@ struct WordMarkerTests {
         // The positions of the markers and of the pieces count the same frames.
         let end = try #require(pieces.last.map { $0.framePosition + AVAudioFramePosition($0.samples.frameCount) })
         #expect(end == AVAudioFramePosition((0.125 * sampleRate).rounded()))
+        // The model reports no marker late, so each marker is in the piece that has its frame.
         for piece in pieces {
-            for marker in piece.wordMarkers ?? [] {
-                #expect(marker.framePosition < piece.framePosition + AVAudioFramePosition(piece.samples.frameCount))
-            }
+            let frames = piece.framePosition ..< piece.framePosition + AVAudioFramePosition(piece.samples.frameCount)
+            #expect((piece.wordMarkers ?? []).allSatisfy { frames.contains($0.framePosition) })
         }
     }
 

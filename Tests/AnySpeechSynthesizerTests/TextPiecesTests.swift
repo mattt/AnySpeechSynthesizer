@@ -212,10 +212,10 @@ struct TextPiecesTests {
         #expect(
             expected.map { $0.range(in: whole).map { String(whole[$0]) } } == ["One two. ", "Three four. ", "Five"]
         )
+        // The model reports no marker late, so each marker is in the piece that has its frame.
         for piece in pieces {
-            for marker in piece.wordMarkers ?? [] {
-                #expect(marker.framePosition < piece.framePosition + AVAudioFramePosition(piece.samples.frameCount))
-            }
+            let frames = piece.framePosition ..< piece.framePosition + AVAudioFramePosition(piece.samples.frameCount)
+            #expect((piece.wordMarkers ?? []).allSatisfy { frames.contains($0.framePosition) })
         }
     }
 
