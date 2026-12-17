@@ -55,6 +55,8 @@ struct SynthesisPipeline {
     private var executorStart = 0.0
     /// The offset of the current executor's text in the whole text, in UTF-16 code units.
     private var textOffset = 0
+    /// The length of the current executor's text, in UTF-16 code units.
+    private var textLength = 0
     /// Whether an executor has given word markers.
     private var givesMarkers = false
     /// The markers that are not in a returned piece yet, with their times in the whole speech.
@@ -145,6 +147,7 @@ struct SynthesisPipeline {
                     try request.validate(for: model.capabilities)
                     hasText = true
                     textOffset = segment.offset
+                    textLength = segment.text.string.utf16.count
                     executorStart = inputDuration
                     runFrameCount = 0
                     self.executor = try await model.makeExecutor(for: request)
@@ -168,6 +171,13 @@ struct SynthesisPipeline {
                     givesMarkers = true
                     for marker in new {
                         let range = marker.textRange
+                        // A marker from a model can have any values. Refuse those that have no place.
+                        guard range.lowerBound >= 0, range.upperBound <= textLength, marker.time.isFinite else {
+                            throw SpeechSynthesisError.invalidResult(
+                                "The model returned a word marker with the range \(range) and the time "
+                                    + "\(marker.time) for a text of \(textLength) UTF-16 code units."
+                            )
+                        }
                         markers.append(
                             SpeechSynthesisWordMarker(
                                 textRange: range.lowerBound + textOffset ..< range.upperBound + textOffset,
@@ -237,7 +247,8 @@ struct SynthesisPipeline {
         var taken: [SynthesizedAudio.WordMarker] = []
         var kept: [SpeechSynthesisWordMarker] = []
         for marker in markers {
-            var frame = AVAudioFramePosition((marker.time * rate).rounded())
+            // A time that is finite can still be too large for a frame position.
+            var frame = AVAudioFramePosition(exactly: (marker.time * rate).rounded()) ?? .max
             if isLast { frame = min(frame, end - 1) }
             if frame < end {
                 taken.append(SynthesizedAudio.WordMarker(textRange: marker.textRange, framePosition: frame))

@@ -139,6 +139,34 @@ struct WordMarkerTests {
         )
     }
 
+    @Test(arguments: [
+        SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: .infinity),
+        SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: .nan),
+        SpeechSynthesisWordMarker(textRange: 0 ..< Int.max, time: 0),
+        SpeechSynthesisWordMarker(textRange: 5 ..< 7, time: 0),
+        SpeechSynthesisWordMarker(textRange: -2 ..< 3, time: 0),
+    ])
+    func aMarkerWithNoPlaceIsAnErrorAndNotACrash(marker: SpeechSynthesisWordMarker) async throws {
+        var model = FakeModel()
+        model.markers = [[marker]]
+        // The text has six UTF-16 code units. In pieces, the second sentence has an offset.
+        let synthesizer = SpeechSynthesizer(model: model)
+        await TestAudio.expectError(.invalidResult, from: Task { try await synthesizer.synthesize("Hello.") })
+        let text = AsyncStream<String> { continuation in
+            continuation.yield("One. Hello.")
+            continuation.finish()
+        }
+        let stream = synthesizer.streamSynthesis(of: text)
+        await TestAudio.expectError(.invalidResult, from: Task { try await TestAudio.collect(stream) })
+    }
+
+    @Test func aTimeTooLargeForAFramePositionGetsTheLastFrame() async throws {
+        var model = FakeModel(pieceCount: 2, pieceLength: 1_000, sampleRate: 24_000)
+        model.markers = [[SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 1e300)]]
+        let audio = try await SpeechSynthesizer(model: model).synthesize("One.")
+        #expect(audio.wordMarkers == [Marker(textRange: 0 ..< 3, framePosition: 1_999)])
+    }
+
     @Test func aMarkersRangeIsInUTF16CodeUnits() {
         let text = "Caf\u{E9} \u{1F600} one"
         // The emoji is two code units, so "one" starts at offset 8.

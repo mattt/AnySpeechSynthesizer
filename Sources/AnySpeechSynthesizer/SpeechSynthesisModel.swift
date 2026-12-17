@@ -229,6 +229,11 @@ public protocol SpeechSynthesisExecutor: Sendable {
     /// Report a marker no later than the call after the one that returns the audio of the word,
     /// and report every marker before ``next()`` returns `nil`.
     ///
+    /// An executor returns `nil` from every call or an array from every call.
+    /// A marker whose range is not in the request's text, or whose time is not finite,
+    /// ends the stream with an error of the kind ``SpeechSynthesisError/Kind/invalidResult``.
+    /// A time before the start of the audio counts as the start, and a time after its end as its last frame.
+    ///
     /// The default implementation returns `nil`, for an engine that gives no markers.
     ///
     /// - Returns: The new markers, or `nil` when the engine gives none for this text.
