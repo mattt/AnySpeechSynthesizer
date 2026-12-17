@@ -50,9 +50,10 @@
     /// as Cloudy's model card asks, and of no more than 300 characters.
     /// A longer sentence has the same cuts as in a text that arrives in pieces.
     /// Each run is new, with the same seed. Intonation does not carry from one run to the next.
-    /// A text that arrives in pieces never waits for text that has not arrived:
-    /// the complete sentences that the synthesizer already has share a run with the same limits,
-    /// and a sentence that is complete alone has its own run.
+    /// A run of a text that arrives in pieces never waits for text that has not arrived:
+    /// it has the sentences that are complete when it starts, with the same limits.
+    /// The synthesizer reads further text while the model speaks,
+    /// so the sentences that arrive during a run share the next run.
     ///
     /// With the markup ``SpeechText/Markup/caramel``,
     /// the tags `<p:200>`, `<p:500>`, and `<p:900>` ask for a short, a medium, or a long pause.

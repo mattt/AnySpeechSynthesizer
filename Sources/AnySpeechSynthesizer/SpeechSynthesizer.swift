@@ -269,13 +269,21 @@ public struct SpeechSynthesizer: Sendable {
     /// continuation.finish()
     /// ```
     ///
-    /// The synthesizer speaks one sentence at a time, each in a run of the model with the same voice and options.
+    /// The synthesizer speaks the text sentence by sentence, in runs of the model with the same voice and options.
+    /// A run is one sentence, unless the model joins sentences as the Caramel-2 model does.
     /// It speaks a sentence when the first letter of the next sentence has arrived,
     /// or when the line or the text ends, because the last sentence so far can still grow.
     /// A sentence of more than 300 characters is cut at a space.
     /// The sentences do not depend on where the elements end.
-    /// The Caramel-2 model speaks up to three sentences in one run when they are complete together,
-    /// as in one element with a paragraph. It does not wait for a sentence that has not arrived.
+    ///
+    /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
+    /// A run starts with the sentences that are complete in the text that has arrived:
+    /// it does not wait for a sentence that has not arrived.
+    /// For this model, the stream also reads further elements while the model speaks a run,
+    /// so the sentences that arrive during a run can share the next run.
+    /// It stops reading when it has 600 UTF-16 code units or more after the text of the current run,
+    /// and continues when a run takes text. An element is never cut, so it can hold one element above that amount.
+    /// The system model speaks one sentence in each run.
     /// A sentence with no letter and no digit, such as one emoji or a punctuation mark alone,
     /// is not spoken, because a model can have no audio for it. The speech continues with the next sentence.
     /// A sentence is what Foundation finds for the current locale,
@@ -286,15 +294,19 @@ public struct SpeechSynthesizer: Sendable {
     /// all the pieces have one sample rate and channel count,
     /// and the range of a word marker is in all of the text, in the order in which it arrived.
     ///
-    /// The stream asks for the next element only when it needs more text.
-    /// An error of the sequence ends the stream with that error, after the audio of the sentences before it.
+    /// For a model that speaks one sentence in each run, the stream asks for the next element
+    /// only when it has no complete sentence to speak.
+    /// A task of the stream iterates the sequence, so the sequence's iterator does not run on the caller's actor.
+    /// An error of the sequence ends the stream with that error, after the audio of the complete sentences
+    /// before it, also when the stream read the error during a run. The sentence that the error cut is not spoken.
     /// A text with nothing to speak, which includes a text with no letter and no digit,
     /// is an error of the kind ``SpeechSynthesisError/Kind/invalidText``, when the sequence ends.
     /// A sentence with words for which the model returns no audio is an error of the kind
     /// ``SpeechSynthesisError/Kind/invalidResult``.
     /// To stop, stop iterating or cancel the task.
-    /// A cancellation ends a wait for text only when the sequence's iterator returns or throws for it,
-    /// as the iterators of `AsyncStream` and `URLSession` do.
+    /// A cancellation ends the stream at once, also during a wait for text, and it cancels the task
+    /// that iterates the sequence. That task ends when the sequence's iterator returns or throws
+    /// for the cancellation, as the iterators of `AsyncStream` and `URLSession` do.
     /// Each iteration of the stream iterates the sequence again,
     /// so iterate the stream once when the sequence can be read once.
     ///

@@ -391,6 +391,50 @@
             #expect(abs(level) <= CaramelParity.Tolerance.levelDifference)
         }
 
+        /// A text in pieces: the sentences that arrive while the model speaks the first sentence
+        /// are one run, which has the samples of a stream of their text.
+        @Test func textThatArrivesDuringARunIsOneRunOfTheModel() async throws {
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            func samples(of text: String) async throws -> [Float] {
+                var samples: [Float] = []
+                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text)) {
+                    samples += audio.samples.channels[0]
+                }
+                return samples
+            }
+            let first = "The birch canoe slid on the smooth planks, and the crew glued the sheet to the wall. "
+            // The end of the line completes the last sentence, so the three sentences are complete together.
+            let rest = "It was cold. The sky was grey. Nobody spoke.\n"
+            #expect(CaramelPlan.segments(of: rest, keepingPauseTags: false) == [rest])
+
+            let (text, continuation) = AsyncStream.makeStream(of: String.self)
+            // The first sentence is complete with the first letter of the second.
+            continuation.yield(first + "I")
+            var pieces: [Float] = []
+            var position: AVAudioFramePosition = 0
+            var isFirst = true
+            for try await audio in synthesizer.streamSynthesis(of: text) {
+                #expect(audio.framePosition == position)
+                position += AVAudioFramePosition(audio.samples.frameCount)
+                pieces += audio.samples.channels[0]
+                if isFirst {
+                    // The rest of the text arrives word by word while the model speaks the first sentence.
+                    // A stream that read an element only when it had no sentence would speak "It was cold." alone.
+                    for word in rest.dropFirst().split(separator: " ", omittingEmptySubsequences: false) {
+                        continuation.yield(word + " ")
+                    }
+                    continuation.finish()
+                    isFirst = false
+                }
+            }
+            // The pieces have a space after the end of the line, which is not spoken.
+            let expected = try await samples(of: first) + samples(of: rest)
+            #expect(pieces.count == expected.count)
+            let difference = CaramelRuntime.relativeDifference(pieces, expected)
+            print("parity: text in pieces against the two runs: \(pieces.count) samples, difference \(difference)")
+            #expect(difference <= CaramelParity.Tolerance.sameRun)
+        }
+
         /// The public interface: one value of a text is the chosen take of the port, mastered.
         @Test(arguments: CaramelParity.takeCaseNames)
         func synthesizerGivesTheMasteredTake(name: String) async throws {

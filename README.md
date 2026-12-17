@@ -143,7 +143,8 @@ try await speech.value
 
 Each element is the next part of the text, not all of the text so far.
 Elements can end anywhere, even inside a word.
-The synthesizer speaks one sentence at a time, with the same voice and options.
+The synthesizer speaks one sentence at a time, with the same voice and options;
+Caramel-2 can speak up to three sentences in one run, as its section describes.
 It starts a sentence when the next one's first letter arrives or the text ends,
 and cuts sentences longer than 300 characters at a space.
 The cuts don't depend on where elements end.
@@ -471,11 +472,13 @@ It makes more mistakes in long text,
 so the model speaks a text in runs of up to three sentences and no more than 300 characters,
 as Cloudy's model card asks.
 Intonation doesn't carry from one run to the next.
-A text that arrives in pieces never waits for text that has not arrived.
-When the synthesizer already has several complete sentences, as from an element with a paragraph,
-they share a run with the same limits; a sentence that is complete alone has its own run.
-The synthesizer reads the next element only when it has no complete sentence,
-so text that arrives one word at a time is spoken one sentence in each run.
+A run of a text that arrives in pieces never waits for text that has not arrived.
+It starts with the sentences that are complete at that time, with the same limits,
+so the first sentence is spoken alone when the second is not complete yet.
+While the model speaks a run, the synthesizer reads further elements,
+so the sentences that arrive during a run share the next run.
+It stops reading when it has 600 UTF-16 code units or more after the text of the current run.
+The last sentence of a text is complete only when the text ends or its line ends.
 
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.
@@ -709,7 +712,7 @@ Provide any credits in `attribution`.
 - Text in pieces is spoken sentence by sentence.
   Each sentence is a separate run of the model, so intonation doesn't carry across sentences,
   and an abbreviation with a period can end a run early.
-  Caramel-2 joins up to three sentences in a run only when they have arrived together.
+  Caramel-2 joins up to three sentences in a run when they are complete before the run starts.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.

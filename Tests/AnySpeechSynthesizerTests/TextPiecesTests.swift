@@ -8,6 +8,104 @@ import Testing
 /// An error that only a test's text throws.
 private struct TextError: Error, Equatable {}
 
+/// A gate that holds the calls to an executor until a test opens it.
+private final class Gate: Sendable {
+    private let isOpen = Mutex(false)
+    private let signals: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+
+    init() {
+        (signals, continuation) = AsyncStream.makeStream(of: Void.self)
+    }
+
+    /// Returns when the gate is open, or throws when the task is cancelled.
+    func pass() async throws {
+        if isOpen.withLock({ $0 }) { return }
+        for await _ in signals { break }
+        try Task.checkCancellation()
+    }
+
+    func open() {
+        isOpen.withLock { $0 = true }
+        continuation.yield()
+    }
+}
+
+/// An executor whose calls wait at a gate.
+private final class GatedExecutor: SpeechSynthesisExecutor {
+    let base: any SpeechSynthesisExecutor
+    let gate: Gate
+
+    init(base: any SpeechSynthesisExecutor, gate: Gate) {
+        self.base = base
+        self.gate = gate
+    }
+
+    func next() async throws -> AudioSamples? {
+        try await gate.pass()
+        return try await base.next()
+    }
+
+    func takeWordMarkers() -> [SpeechSynthesisWordMarker]? { base.takeWordMarkers() }
+}
+
+/// A value that a test sets from any task.
+private final class Shared<Value: Sendable>: Sendable {
+    private let storage: Mutex<Value>
+    init(_ value: Value) { storage = Mutex(value) }
+    var value: Value {
+        get { storage.withLock { $0 } }
+        set { storage.withLock { $0 = newValue } }
+    }
+    func add(_ amount: Value) where Value == Int { storage.withLock { $0 += amount } }
+}
+
+/// A text in pieces that counts the elements that its reader has asked for.
+///
+/// The reader asks for an element only after it has kept the element before,
+/// so a count of `n + 1` says that the reader has the first `n` elements.
+private struct CountingText: AsyncSequence, Sendable {
+    typealias Element = String
+
+    let base: AsyncThrowingStream<String, any Error>
+    let requests = Shared(0)
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var base: AsyncThrowingStream<String, any Error>.AsyncIterator
+        let requests: Shared<Int>
+
+        mutating func next() async throws -> String? {
+            requests.add(1)
+            return try await base.next()
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(base: base.makeAsyncIterator(), requests: requests)
+    }
+}
+
+/// A text whose reader gets no element and no end until a test releases it, also when its task is cancelled.
+private struct StubbornText: AsyncSequence, Sendable {
+    typealias Element = String
+
+    let requests = Shared(0)
+    let isReleased = Shared(false)
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let requests: Shared<Int>
+        let isReleased: Shared<Bool>
+
+        mutating func next() async throws -> String? {
+            requests.add(1)
+            while !isReleased.value { try? await Task.sleep(for: .milliseconds(5)) }
+            return nil
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(requests: requests, isReleased: isReleased) }
+}
+
 /// Tests of how a text that arrives in pieces is cut.
 @Suite struct SentenceSplitterTests {
     typealias Segment = SentenceSplitter.Segment
@@ -203,6 +301,8 @@ struct TextPiecesTests {
     struct JoiningModel: SpeechSynthesisModel, SentenceJoiningModel {
         var base: FakeModel
         var maximumSentencesPerRun: Int
+        /// A gate at which every call to an executor waits, or `nil` for calls that do not wait.
+        fileprivate var gate: Gate?
 
         var availability: Availability<FakeModel.UnavailableReason> { base.availability }
         var capabilities: SpeechSynthesisCapabilities { base.capabilities }
@@ -212,7 +312,8 @@ struct TextPiecesTests {
         }
         func voices() async throws -> [SpeechSynthesizer.Voice] { try await base.voices() }
         func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
-            try await base.makeExecutor(for: request)
+            let executor = try await base.makeExecutor(for: request)
+            return gate.map { GatedExecutor(base: executor, gate: $0) } ?? executor
         }
     }
 
@@ -221,7 +322,15 @@ struct TextPiecesTests {
         let joining = JoiningModel(base: base, maximumSentencesPerRun: 3)
         // The first element has four complete sentences and the start of a fifth.
         let pieces = ["One. Two. Three. Four. Fi", "ve. Six."]
-        _ = try await TestAudio.collect(SpeechSynthesizer(model: joining).streamSynthesis(of: text(pieces)))
+        let (open, continuation) = AsyncStream.makeStream(of: String.self)
+        let stream = SpeechSynthesizer(model: joining).streamSynthesis(of: open)
+        let reader = Task { try await TestAudio.collect(stream) }
+        continuation.yield(pieces[0])
+        try await TestAudio.wait { base.log.requests.count == 2 }
+        continuation.yield(pieces[1])
+        try await TestAudio.wait { base.log.requests.count == 3 }
+        continuation.finish()
+        _ = try await TestAudio.result(of: reader).get()
         // "Five." is complete only when "Six" starts, so it is alone in its run: the run does not wait for "Six.".
         #expect(base.log.requests.map(\.text.string) == ["One. Two. Three. ", "Four. ", "Five. ", "Six."])
         #expect(base.log.requests.allSatisfy { $0.delivery == .incremental })
@@ -284,11 +393,16 @@ struct TextPiecesTests {
         let base = model()
         // The emoji sentence is not spoken, so "Three." does not follow "Two. " in the text and starts a run.
         let whole = "One. Two. \u{1F600}! Three. Four. Five. Six. Seven."
+        let (open, continuation) = AsyncStream.makeStream(of: String.self)
         let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3)).streamSynthesis(
-            of: text([whole]),
+            of: open,
             options: SynthesisOptions(sampleRate: sampleRate)
         )
-        let pieces = try await TestAudio.collect(stream)
+        let reader = Task { try await TestAudio.collect(stream) }
+        continuation.yield(whole)
+        try await TestAudio.wait { base.log.requests.count == 3 }
+        continuation.finish()
+        let pieces = try await TestAudio.result(of: reader).get()
         // The last sentence is complete only when the text ends, so the run of "Six. " does not wait for it.
         let runs = ["One. Two. ", "Three. Four. Five. ", "Six. ", "Seven."]
         #expect(base.log.requests.map(\.text.string) == runs)
@@ -310,6 +424,168 @@ struct TextPiecesTests {
             markers.map(\.framePosition)
                 == [0, 0.1, 0.29, 0.34].map { AVAudioFramePosition(($0 * rate).rounded()) }
         )
+    }
+
+    // MARK: Text that is read during a run
+
+    /// A text that a test gives in pieces, with the count of the elements that the synthesizer asked for.
+    private func countingText() -> (
+        text: CountingText, continuation: AsyncThrowingStream<String, any Error>.Continuation
+    ) {
+        let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+        return (CountingText(base: base), continuation)
+    }
+
+    @Test func textThatArrivesDuringARunJoinsTheNextRun() async throws {
+        let base = model()
+        let gate = Gate()
+        let (text, continuation) = countingText()
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3, gate: gate))
+            .streamSynthesis(of: text)
+        let reader = Task { try await TestAudio.collect(stream) }
+        continuation.yield("One. T")
+        // The first run starts with the only complete sentence, and waits at the gate.
+        try await TestAudio.wait { base.log.requests.count == 1 }
+        #expect(base.log.requests.map(\.text.string) == ["One. "])
+
+        // Two sentences become complete while the model speaks. The third request says that the reader has them.
+        continuation.yield("wo. Three. Fo")
+        try await TestAudio.wait(for: .seconds(2)) { text.requests.value == 3 }
+        #expect(base.log.requests.count == 1)
+        gate.open()
+        try await TestAudio.wait { base.log.requests.count >= 2 }
+        continuation.yield("ur.")
+        continuation.finish()
+        let pieces = try await TestAudio.result(of: reader).get()
+        // "Four." was not complete when the second run started, so that run did not wait for it.
+        #expect(base.log.requests.map(\.text.string) == ["One. ", "Two. Three. ", "Four."])
+
+        // The speech is one timeline, and each marker has the range of its run in the whole text.
+        var position: AVAudioFramePosition = 0
+        for piece in pieces {
+            #expect(piece.framePosition == position)
+            position += AVAudioFramePosition(piece.samples.frameCount)
+        }
+        #expect(position == 2_200)
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.map(\.textRange) == [0 ..< 5, 5 ..< 17, 17 ..< 22])
+        #expect(markers.map(\.framePosition) == [0, 500, 1_700])
+    }
+
+    @Test func textThatIsReadDuringARunHasALimit() async throws {
+        let base = model(markers: false)
+        let gate = Gate()
+        // A text without an end, in elements of one sentence of 100 UTF-16 code units.
+        let element = "Word " + String(repeating: "word ", count: 18) + "end. "
+        #expect(element.utf16.count == 100)
+        let text = CountingText(base: AsyncThrowingStream(unfolding: { element }))
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3, gate: gate))
+            .streamSynthesis(of: text)
+        let reader = Task {
+            var frameCount = 0
+            for try await piece in stream {
+                frameCount += piece.samples.frameCount
+                // A run is 300 code units at most, so this audio is of two runs or more.
+                if frameCount >= 40_000 { break }
+            }
+        }
+        /// The code units that the runs have taken, and those that the text was asked for.
+        func counts() -> (taken: Int, asked: Int) {
+            (base.log.requests.reduce(0) { $0 + $1.text.string.utf16.count }, text.requests.value * 100)
+        }
+        // The text gives its elements at once, so the first run has one to three of them.
+        // During the run, the reader stops when it has 600 code units after the text of the run.
+        try await TestAudio.wait(for: .seconds(2)) { counts().taken > 0 && counts().asked == counts().taken + 600 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(base.log.requests.count == 1)
+        #expect(counts().asked == counts().taken + 600)
+
+        // The next runs take the text that the reader has, and the reader keeps to its limit.
+        gate.open()
+        _ = try await TestAudio.result(of: reader).get()
+        let texts = base.log.requests.map(\.text.string)
+        #expect(texts.count >= 2)
+        #expect(texts.dropFirst().allSatisfy { $0 == element + element + element }, "\(texts.map(\.count))")
+        #expect(counts().asked <= counts().taken + 600)
+    }
+
+    @Test func aModelThatDoesNotJoinReadsNoTextDuringARun() async throws {
+        let base = model(markers: false)
+        let gate = Gate()
+        let (text, continuation) = countingText()
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 1, gate: gate))
+            .streamSynthesis(of: text)
+        let reader = Task { try await TestAudio.collect(stream) }
+        continuation.yield("One. T")
+        continuation.yield("wo. Three.")
+        continuation.finish()
+        try await TestAudio.wait { base.log.requests.count == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        // The stream asked for the element that completed the first sentence, and for no other.
+        #expect(text.requests.value == 1)
+        gate.open()
+        _ = try await TestAudio.result(of: reader).get()
+        #expect(base.log.requests.map(\.text.string) == ["One. ", "Two. ", "Three."])
+    }
+
+    @Test func anErrorOfTextThatWasReadDuringARunComesAfterTheSentencesBeforeIt() async throws {
+        let base = model(markers: false)
+        let gate = Gate()
+        let (text, continuation) = countingText()
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3, gate: gate))
+            .streamSynthesis(of: text)
+        let frameCount = Shared(0)
+        let reader = Task {
+            for try await piece in stream { frameCount.add(piece.samples.frameCount) }
+        }
+        continuation.yield("One. T")
+        try await TestAudio.wait { base.log.requests.count == 1 }
+        // The text fails while the model speaks the first run.
+        continuation.yield("wo. Three. Fo")
+        continuation.finish(throwing: TextError())
+        try await TestAudio.wait(for: .seconds(2)) { text.requests.value == 3 }
+        gate.open()
+        let result = await TestAudio.result(of: reader)
+        #expect(throws: TextError.self) { try result.get() }
+        // The complete sentences from before the error are spoken, and the sentence that it cut is not.
+        #expect(base.log.requests.map(\.text.string) == ["One. ", "Two. Three. "])
+        #expect(frameCount.value == 1_700)
+    }
+
+    @Test func cancellationStopsTheReadingOfTheText() async throws {
+        let base = model(markers: false)
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let isTerminated = Shared(false)
+        continuation.onTermination = { _ in isTerminated.value = true }
+        // The gate stays closed, so the model speaks the first run until the task is cancelled.
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3, gate: Gate()))
+            .streamSynthesis(of: text)
+        let reader = Task { try await TestAudio.collect(stream) }
+        continuation.yield("One. T")
+        try await TestAudio.wait { base.log.requests.count == 1 }
+        reader.cancel()
+        let result = await TestAudio.result(of: reader)
+        #expect(throws: CancellationError.self) { try result.get() }
+        // The wait for the next element ends, because the task that reads the text is cancelled too.
+        try await TestAudio.wait(for: .seconds(2)) { isTerminated.value }
+    }
+
+    @Test func cancellationEndsAWaitForTextThatDoesNotEndForIt() async throws {
+        let text = StubbornText()
+        let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text)
+        let reader = Task { try await TestAudio.collect(stream) }
+        try await TestAudio.wait { text.requests.value == 1 }
+        // The text is released after 3 seconds at the latest, so that a stream that waits for it ends too.
+        let release = Task {
+            try await Task.sleep(for: .seconds(3))
+            text.isReleased.value = true
+        }
+        reader.cancel()
+        let result = await TestAudio.result(of: reader)
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(!text.isReleased.value, "The stream ended only when the text was released.")
+        release.cancel()
+        text.isReleased.value = true
     }
 
     @Test(arguments: [nil, 48_000.0, 8_000.0])
