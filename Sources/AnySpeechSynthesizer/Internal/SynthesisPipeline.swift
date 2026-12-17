@@ -200,6 +200,8 @@ struct SynthesisPipeline {
         } catch {
             // A failure is the end of the run.
             finish()
+            // A cancelled task gets `CancellationError`, whatever a reader or an executor throws for it.
+            if Task.isCancelled { throw CancellationError() }
             throw error
         }
     }

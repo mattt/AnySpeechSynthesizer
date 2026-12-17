@@ -18,7 +18,8 @@ import AVFoundation
 /// so that a marker that the model reports just after the audio of its word is in the correct piece.
 ///
 /// To stop early, stop iterating or cancel the task.
-/// A cancelled stream throws `CancellationError`.
+/// A cancelled stream throws `CancellationError`, also when the model or the text's sequence
+/// throws another error for the cancellation, such as `URLError.cancelled`.
 /// All the pieces of one stream have one sample rate and channel count.
 /// An error is the end of the stream: the iterator returns `nil` afterward.
 public struct SynthesisStream: AsyncSequence, Sendable {

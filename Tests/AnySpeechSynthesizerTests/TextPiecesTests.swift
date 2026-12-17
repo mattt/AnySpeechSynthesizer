@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Synchronization
 import Testing
 
 @testable import AnySpeechSynthesizer
@@ -349,6 +350,16 @@ struct TextPiecesTests {
         continuation.finish()
     }
 
+    @Test func aCancelledStreamThrowsCancellationWhateverTheTextThrows() async throws {
+        let text = CancelledURLText()
+        let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text)
+        let reader = Task { try await TestAudio.collect(stream) }
+        try await TestAudio.wait { text.waits.value.withLock { $0 } == 1 }
+        reader.cancel()
+        let result = await TestAudio.result(of: reader)
+        #expect(throws: CancellationError.self) { try result.get() }
+    }
+
     @Test func eachIterationReadsTheTextAgain() async throws {
         let model = model()
         let stream = SpeechSynthesizer(model: model).streamSynthesis(of: ["One. ", "Two."].async)
@@ -365,6 +376,32 @@ struct TextPiecesTests {
         _ = try await TestAudio.result(of: play).get()
         #expect(output.scheduled.reduce(0, +) == 1_600)
         #expect(output.sampleRate == 10_000)
+    }
+}
+
+/// A text that never arrives, and that throws `URLError.cancelled` when its task is cancelled, as a network read does.
+private struct CancelledURLText: AsyncSequence, Sendable {
+    typealias Element = String
+    final class Counter: Sendable {
+        let value = Mutex(0)
+    }
+
+    let waits = Counter()
+
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(waits: waits) }
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let waits: Counter
+
+        mutating func next() async throws -> String? {
+            waits.value.withLock { $0 += 1 }
+            do {
+                try await Task.sleep(for: .seconds(3_600))
+            } catch {
+                throw URLError(.cancelled)
+            }
+            return nil
+        }
     }
 }
 

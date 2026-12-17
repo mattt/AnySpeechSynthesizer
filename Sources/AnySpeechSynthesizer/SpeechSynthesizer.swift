@@ -286,6 +286,8 @@ public struct SpeechSynthesizer: Sendable {
     /// A text with nothing to speak is an error of the kind ``SpeechSynthesisError/Kind/invalidText``,
     /// when the sequence ends.
     /// To stop, stop iterating or cancel the task.
+    /// A cancellation ends a wait for text only when the sequence's iterator returns or throws for it,
+    /// as the iterators of `AsyncStream` and `URLSession` do.
     /// Each iteration of the stream iterates the sequence again,
     /// so iterate the stream once when the sequence can be read once.
     ///
