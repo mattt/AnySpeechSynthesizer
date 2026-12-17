@@ -16,7 +16,11 @@ import Foundation
 /// after "One. (", the text "two)." continues the sentence, and "Two)." starts a new one.
 /// The splitter waits for that letter, or for the end of the line or of the text.
 ///
-/// The segments are the whole text in order. The splitter does not return a segment that is only whitespace.
+/// The segments are in the order of the text.
+/// The splitter does not return a segment with no letter and no digit,
+/// such as a blank line, one emoji, or a punctuation mark alone:
+/// a model has no word to speak for it, and can return no audio.
+/// The offset of the segment that follows counts the text that is not returned.
 struct SentenceSplitter {
     /// A part of the text for one run of a model.
     struct Segment: Equatable {
@@ -106,9 +110,9 @@ struct SentenceSplitter {
         return sentence.startIndex
     }
 
-    /// Counts a segment's length, and keeps the segment when it has text to speak.
+    /// Counts a segment's length, and keeps the segment when it has a letter or a digit to speak.
     private mutating func take(_ text: String, into segments: inout [Segment]) {
-        if text.contains(where: { !$0.isWhitespace }) {
+        if text.contains(where: { $0.isLetter || $0.isNumber }) {
             segments.append(Segment(text: text, offset: offset))
         }
         offset += text.utf16.count

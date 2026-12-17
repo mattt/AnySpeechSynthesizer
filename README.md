@@ -134,6 +134,8 @@ The synthesizer speaks one sentence at a time, with the same voice and options.
 It starts a sentence when the next one's first letter arrives or the text ends,
 and cuts sentences longer than 300 characters at a space.
 The cuts don't depend on where elements end.
+A sentence without letters or digits, such as a lone emoji, is skipped.
+Text with nothing but such sentences causes an `invalidText` error.
 The text must be plain.
 
 The result is one utterance.

@@ -539,6 +539,28 @@ struct SystemSpeechSynthesisModelTests {
         #expect(positions.dropFirst(3).first == AVAudioFramePosition(first.samples.frameCount) + alone)
     }
 
+    @Test func markersAfterASkippedSentenceSelectTheirWords() async throws {
+        let parts = ["One two. \u{1F600}", "! Three four."]
+        let text = AsyncStream<String> { continuation in
+            for part in parts { continuation.yield(part) }
+            continuation.finish()
+        }
+        let voice = try await englishVoice()
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: text, voice: voice))
+        let whole = SynthesizedAudio(
+            samples: try #require(pieces.first?.samples),
+            framePosition: 0,
+            wordMarkers: pieces.flatMap { $0.wordMarkers ?? [] }
+        )
+        #expect(try words(of: whole, in: parts.joined()) == ["One", "two", "Three", "four"])
+        // The speech has no audio for the emoji: it is as long as the two sentences.
+        let first = try await synthesizer.synthesize("One two. ", voice: voice)
+        let second = try await synthesizer.synthesize("Three four.", voice: voice)
+        #expect(
+            pieces.reduce(0) { $0 + $1.samples.frameCount } == first.samples.frameCount + second.samples.frameCount
+        )
+    }
+
     @Test func aDirectCallChecksTheRequestAsTheSynthesizerDoes() async throws {
         let model = SystemSpeechSynthesisModel()
         func refuse(_ kind: SpeechSynthesisError.Kind, _ request: SpeechSynthesisRequest) async {

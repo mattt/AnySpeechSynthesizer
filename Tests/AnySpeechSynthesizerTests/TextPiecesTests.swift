@@ -104,7 +104,8 @@ private struct TextError: Error, Equatable {}
         // The end of a line is the end of a sentence, whatever follows.
         #expect(splitter.add("wo.\n") == [])
         #expect(splitter.add("(") == [Segment(text: "(\"Two.\n", offset: 5)])
-        #expect(splitter.finish() == [Segment(text: "(", offset: 12)])
+        // A bracket alone has nothing to speak.
+        #expect(splitter.finish().isEmpty)
     }
 
     @Test(arguments: [
@@ -116,11 +117,12 @@ private struct TextError: Error, Equatable {}
     ])
     func everyCutOfATextInTwoPiecesGivesTheSameSegments(text: String) {
         let whole = segments(of: [text])
-        // Each segment is at its offset in the text. A line with only whitespace is in no segment.
+        // Each segment is at its offset in the text. A sentence with no letter and no digit is in no segment.
         for segment in whole {
             #expect(text[String.Index(utf16Offset: segment.offset, in: text)...].hasPrefix(segment.text))
         }
-        #expect(whole.map(\.text).joined().filter { !$0.isWhitespace } == text.filter { !$0.isWhitespace })
+        func words(_ text: String) -> String { text.filter { $0.isLetter || $0.isNumber } }
+        #expect(words(whole.map(\.text).joined()) == words(text))
         for index in text.indices {
             let parts = [String(text[..<index]), String(text[index...])]
             #expect(segments(of: parts) == whole, "\(parts)")
@@ -132,6 +134,19 @@ private struct TextError: Error, Equatable {}
         let segments = segments(of: [String(repeating: "a", count: 650)])
         #expect(segments.map(\.text.count) == [300, 300, 50])
         #expect(segments.map(\.offset) == [0, 300, 600])
+    }
+
+    @Test func aSentenceWithNoLetterAndNoDigitIsNotASegment() {
+        // The emoji is two UTF-16 code units, so the last sentence starts at offset 9.
+        let text = "One. \u{1F600}! Two."
+        let expected = [Segment(text: "One. ", offset: 0), Segment(text: "Two.", offset: 9)]
+        #expect(segments(of: [text]) == expected)
+        #expect(segments(of: text.map { String($0) }) == expected)
+        #expect(segments(of: ["\u{1F600}"]).isEmpty)
+        #expect(segments(of: ["\u{1F600}! ", "... ", "\u{2014}\n", "?!"]).isEmpty)
+        // A digit is spoken, in any script.
+        #expect(segments(of: ["7"]) == [Segment(text: "7", offset: 0)])
+        #expect(segments(of: ["\u{0663}"]) == [Segment(text: "\u{0663}", offset: 0)])
     }
 
     @Test func whitespaceIsNotASegment() {
@@ -256,7 +271,20 @@ struct TextPiecesTests {
         _ = try await TestAudio.result(of: reader).get()
     }
 
-    @Test(arguments: [[], ["  ", "\n"]])
+    @Test func aSentenceWithNoWordIsSkippedAndTheMarkersAfterItKeepTheirPlaces() async throws {
+        let model = model()
+        let whole = "One. \u{1F600}! Two."
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text(["One. \u{1F600}", "! Two."]))
+        let pieces = try await TestAudio.collect(stream)
+        #expect(model.log.requests.map(\.text.string) == ["One. ", "Two."])
+        // The speech is the two sentences, one after the other: 9 code units are 900 frames.
+        #expect(pieces.reduce(0) { $0 + $1.samples.frameCount } == 900)
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.map(\.framePosition) == [0, 500])
+        #expect(markers.map { $0.range(in: whole).map { String(whole[$0]) } } == ["One. ", "Two."])
+    }
+
+    @Test(arguments: [[], ["  ", "\n"], ["\u{1F600}"], ["\u{1F600}! ", "... \u{1F600}", "\n?"]])
     func aTextWithNothingToSpeakIsAnError(pieces: [String]) async throws {
         let model = model()
         let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text(pieces))

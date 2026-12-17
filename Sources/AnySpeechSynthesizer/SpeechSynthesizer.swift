@@ -274,6 +274,8 @@ public struct SpeechSynthesizer: Sendable {
     /// or when the line or the text ends, because the last sentence so far can still grow.
     /// A sentence of more than 300 characters is cut at a space.
     /// The sentences do not depend on where the elements end.
+    /// A sentence with no letter and no digit, such as one emoji or a punctuation mark alone,
+    /// is not spoken, because a model can have no audio for it. The speech continues with the next sentence.
     /// A sentence is what Foundation finds for the current locale,
     /// so an abbreviation with a period can end a run early.
     /// The text is plain: markup such as SSML cannot be cut safely.
@@ -284,8 +286,10 @@ public struct SpeechSynthesizer: Sendable {
     ///
     /// The stream asks for the next element only when it needs more text.
     /// An error of the sequence ends the stream with that error, after the audio of the sentences before it.
-    /// A text with nothing to speak is an error of the kind ``SpeechSynthesisError/Kind/invalidText``,
-    /// when the sequence ends.
+    /// A text with nothing to speak, which includes a text with no letter and no digit,
+    /// is an error of the kind ``SpeechSynthesisError/Kind/invalidText``, when the sequence ends.
+    /// A sentence with words for which the model returns no audio is an error of the kind
+    /// ``SpeechSynthesisError/Kind/invalidResult``.
     /// To stop, stop iterating or cancel the task.
     /// A cancellation ends a wait for text only when the sequence's iterator returns or throws for it,
     /// as the iterators of `AsyncStream` and `URLSession` do.
