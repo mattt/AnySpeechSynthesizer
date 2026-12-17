@@ -1,0 +1,103 @@
+AnySpeechSynthesizer
+
+This product includes software adapted from Caramel-2
+(https://huggingface.co/naklecha/caramel-2,
+revision c9d3330b16626cbbf49339387c67386326aed792),
+licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0):
+
+    Caramel-2
+    Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so)
+
+    This product includes the Caramel-2 model weights and inference code
+    developed by Cloudy (https://cloudy.so).
+
+    Distilled from VoxCPM2 by OpenBMB (Apache License 2.0).
+
+The adapted files are in Sources/AnySpeechSynthesizer, and they are compiled
+only with the MLX package trait:
+
+- Internal/Caramel/CaramelTokenizer.swift ports CaramelTokenizer and its
+  constants from caramel.py.
+- Internal/Caramel/CaramelConfiguration.swift describes the keys of
+  config.json that caramel.py reads.
+- Internal/Caramel/CaramelTransformer.swift ports RotaryTable, Attention,
+  SwiGLU, TransformerBlock, and TransformerStack from caramel.py.
+- Internal/Caramel/CaramelAcousticModel.swift ports BottleneckQuantizer,
+  PatchEncoder, TimeMLP, FlowEstimator, and CaramelAcousticModel from
+  caramel.py, and the two steps that CaramelEngine compiles.
+- Internal/Caramel/CaramelSampler.swift ports _guidance_schedule from
+  caramel.py. The schedule follows src/voxcpm/modules/locdit/unified_cfm.py
+  in VoxCPM (https://github.com/OpenBMB/VoxCPM), Copyright OpenBMB,
+  licensed under the Apache License, Version 2.0.
+- Internal/Caramel/CaramelVocoder.swift ports _snake, _cconv, and
+  CaramelVocoder from caramel.py.
+- Internal/Caramel/CaramelRuntime.swift ports the loading of the files and
+  the loops that make the patches of a run and of a batch of takes from
+  CaramelEngine in caramel.py.
+- Internal/Caramel/CaramelMastering.swift ports _master_audio and
+  _score_candidates from caramel.py.
+- Models/CaramelSpeechSynthesisModel.swift copies the descriptions of the six
+  tones, the default seed, and the default numbers of steps from caramel.py.
+
+Changes from the original: the code is rewritten in Swift for MLX Swift; the
+byte-pair encoder is new code that replaces the tokenizers package; a run
+makes one patch for each call; the noise of a run comes from a key of its own;
+the text is spoken in runs of up to three sentences; a whole take is decoded a
+few patches at a time; the signal processing of
+SciPy, NumPy, and pyloudnorm is new code in Swift; and the mastering does not
+encode the audio with Opus.
+Each adapted file starts with a notice that states its source and its changes.
+
+Internal/Caramel/CaramelSignal.swift contains a loudness meter adapted from
+pyloudnorm 0.2.0 (https://github.com/csteinmetz1/pyloudnorm), which
+caramel.py calls. The meter is rewritten in Swift for one channel. pyloudnorm
+has this license:
+
+    MIT License
+
+    Copyright (c) 2018 Christian Steinmetz
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+The other functions of that file are new code, written from the definitions of
+the SciPy and NumPy functions that caramel.py calls.
+
+Internal/Caramel/CaramelAssetStore.swift is not adapted code. It is new code
+that names the Hugging Face repository, the revision, and the path, the size,
+the SHA-256 digest, and the Git blob identifier of each of the five files.
+These values are facts about the repository, and they come from its records.
+
+scripts/caramel_reference.py imports caramel.py, which it does not contain.
+It repeats the statements of CaramelEngine._patches to record their values,
+and it calls _patches_batch, _score_candidates, and _master_audio.
+The files in Tests/AnySpeechSynthesizerTests/Caramel/Fixtures hold values
+that this script computed with caramel.py. The file config.json there is an
+unchanged copy of Caramel-2's config.json at the revision above.
+
+The model weights are not part of this repository. The code downloads them
+from https://huggingface.co/naklecha/caramel-2 when an application asks for
+them. They are under the Apache License, Version 2.0, with the notice above.
+An application that distributes the weights, or a changed copy of them,
+must include that license and that notice.
+
+An application that is built with the MLX package trait contains the adapted
+code above in compiled form, with the loudness meter adapted from pyloudnorm.
+It must include the Apache License, the notice above, and pyloudnorm's license
+with the application, also when its users download the weights themselves.

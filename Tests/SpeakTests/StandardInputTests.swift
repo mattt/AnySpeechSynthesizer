@@ -136,4 +136,46 @@ struct StandardInputTests {
         let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         #expect(message.isEmpty)
     }
+
+    #if MLX
+        /// A tone that is not one of the six is an error of the command line, before any synthesis.
+        @Test func anUnknownToneIsAnError() async throws {
+            let scratch = try makeScratch()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let output = scratch.appending(path: "speech.wav")
+            for model in ["system", "caramel"] {
+                let (process, _, errors, exit) = try start(
+                    arguments: ["Hello.", "--model", model, "--tone", "calm", "--output", output.path]
+                )
+                await waitForExit(of: process, exit)
+                let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                #expect(process.terminationStatus == 64, "\(message)")
+                #expect(message.contains("The tone \"calm\" is unknown."))
+                #expect(message.contains("normal, thinking, happy, excited, serious, shout"))
+                #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+            }
+        }
+
+        /// The system model does not read the options of the caramel model, as the caramel model ignores a rate.
+        @Test func theSystemModelIgnoresTheOptionsOfTheCaramelModel() async throws {
+            let scratch = try makeScratch()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let output = scratch.appending(path: "speech.wav")
+            let (process, _, errors, exit) = try start(
+                arguments: [
+                    "Hello.", "--tone", "happy", "--seed", "3", "--steps", "9", "--takes", "2", "--no-mastering",
+                    "--output", output.path,
+                ]
+            )
+            await waitForExit(of: process, exit)
+            let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let names = try FileManager.default.contentsOfDirectory(atPath: scratch.path)
+            withKnownIssue("The machine has no voice, so the command cannot speak.") {
+                #expect(process.terminationStatus == 0, "\(message)")
+                #expect(names == ["speech.wav"])
+            } when: {
+                message.contains("no voice")
+            }
+        }
+    #endif
 }

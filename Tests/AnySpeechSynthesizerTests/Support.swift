@@ -369,3 +369,40 @@ func expectError(
         Issue.record("Expected \(kind); the error is \(error).", sourceLocation: sourceLocation)
     }
 }
+
+/// A value that a test sets from any task.
+final class Shared<Value: Sendable>: Sendable {
+    private let storage: Mutex<Value>
+    init(_ value: Value) { storage = Mutex(value) }
+    var value: Value {
+        get { storage.withLock { $0 } }
+        set { storage.withLock { $0 = newValue } }
+    }
+    func add(_ amount: Value) where Value == Int { storage.withLock { $0 += amount } }
+    func update(_ change: (inout Value) -> Void) { storage.withLock { change(&$0) } }
+}
+
+/// A text in pieces that counts the elements that its reader has asked for.
+///
+/// The reader asks for an element only after it has kept the element before,
+/// so a count of `n + 1` says that the reader has the first `n` elements.
+struct CountingText: AsyncSequence, Sendable {
+    typealias Element = String
+
+    let base: AsyncThrowingStream<String, any Error>
+    let requests = Shared(0)
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var base: AsyncThrowingStream<String, any Error>.AsyncIterator
+        let requests: Shared<Int>
+
+        mutating func next() async throws -> String? {
+            requests.add(1)
+            return try await base.next()
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(base: base.makeAsyncIterator(), requests: requests)
+    }
+}

@@ -153,3 +153,36 @@ private func readmeCustomModel() {
         }
     }
 }
+
+#if MLX
+    private func readmeCaramel() async throws {
+        let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+        if let request = try await synthesizer.assetInstallationRequest() {
+            print("Downloading \(request.progress.totalUnitCount) bytes")
+            try await request.downloadAndInstall()
+        }
+        try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")
+    }
+
+    private func readmeCaramelTone(synthesizer: SpeechSynthesizer) async throws {
+        var options = SynthesisOptions()
+        options[custom: CaramelSpeechSynthesisModel.self] = .init(tone: .happy)
+        try await synthesizer.speak("I can't believe you remembered.", options: options)
+    }
+
+    private func readmeCaramelTakes(synthesizer: SpeechSynthesizer) async throws {
+        var options = SynthesisOptions()
+        options[custom: CaramelSpeechSynthesisModel.self] = .init(takes: 2)
+        try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav"), options: options)
+        options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
+    }
+
+    private func readmeCaramelPauses(synthesizer: SpeechSynthesizer) async throws {
+        try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
+    }
+
+    private func readmeCaramelControlTokens(synthesizer: SpeechSynthesizer, reply: String) async throws {
+        let text = CaramelSpeechSynthesisModel.removingControlTokens(from: reply)
+        try await synthesizer.speak(SpeechText(text))
+    }
+#endif
