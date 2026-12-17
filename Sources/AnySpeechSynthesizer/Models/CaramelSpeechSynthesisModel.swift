@@ -58,10 +58,11 @@
     ///
     /// ## Audio
     ///
-    /// The audio is mono at 48 kHz, in pieces of 320 milliseconds.
+    /// The audio is mono at 48 kHz. The model makes it in patches of 160 milliseconds, and a piece is two patches.
+    /// The last piece of a sentence has one patch when the sentence has an odd number of them.
     /// The model makes each piece when the synthesizer asks for it,
     /// so a stream starts to play before the text is spoken, and a slow reader holds no audio back.
-    /// A stream or playback uses 7 sampling steps for each piece, and a file or one value uses 16,
+    /// A stream or playback uses 7 sampling steps for each patch, and a file or one value uses 16,
     /// as `stream` and `generate` do in Cloudy's code.
     /// Set ``CustomSynthesisOptions/steps`` to choose.
     /// The model reports no word timing, so the audio has no word markers.
@@ -75,9 +76,12 @@
     /// ## Memory
     ///
     /// The weights use about 2.3 GB of memory.
-    /// Runs share the loaded weights, and the model admits one run at a time:
-    /// a second run waits until the first has returned its last piece or is released.
-    /// The weights stay loaded for 30 seconds after the last run ends,
+    /// Runs share the loaded weights, and the model admits one request at a time.
+    /// A request keeps its turn from its first piece until it has returned its last piece or is released.
+    /// The model makes a piece only when it is read, so a stream that an app holds and does not read
+    /// keeps the other requests waiting.
+    /// The weights stay loaded for 30 seconds after the last request is released,
+    /// which can be later than the end of its audio,
     /// so that the sentences of a text that arrives in pieces do not each load them.
     /// While the weights are loaded, the model limits MLX's cache of free GPU buffers to 256 MB,
     /// unless the limit is already lower.
@@ -86,10 +90,14 @@
     /// ## License
     ///
     /// Caramel-2's code and weights have the Apache License, Version 2.0.
-    /// Show ``attribution`` in your app's acknowledgments.
+    /// An app that is built with the `MLX` trait contains this port of Caramel-2's code in compiled form,
+    /// so it distributes a work derived from that code, also when its users download the weights.
+    /// Include the text of the license and the attribution in this package's `NOTICE` file with the app,
+    /// for example in its acknowledgments. ``attribution`` holds the same attribution.
+    ///
     /// The package downloads the weights from Hugging Face and does not contain them.
-    /// An app that contains the weights, or hosts a copy of them, distributes them,
-    /// and must include Caramel-2's `LICENSE` and `NOTICE` files.
+    /// An app that contains the weights, or hosts a copy of them, also distributes the weights,
+    /// and must include Caramel-2's `LICENSE` and `NOTICE` files with them.
     public struct CaramelSpeechSynthesisModel: SpeechSynthesisModel {
         /// A reason for which the model is unavailable.
         public enum UnavailableReason: Sendable, Hashable {
@@ -313,12 +321,19 @@
             case .unavailable(.unsupportedPlatform), .unavailable(.unsupportedHardware):
                 throw unavailableError
             case .unavailable(.assetsNotInstalled), .unavailable(.assetsInstalling):
-                throw SpeechSynthesisError.missingAssets(
-                    "The files of Caramel-2 are not installed. Install them with assetInstallationRequest()."
-                )
+                throw missingAssetsError
             }
-            let runtime = try await CaramelRuntime.shared(contentsOf: store.directory(for: checkpoint))
+            // The identities are those of the files that the store verified. The runtime loads no other file.
+            guard let identities = store.verifiedIdentities(of: checkpoint) else { throw missingAssetsError }
+            let runtime = try await CaramelRuntime.shared(
+                contentsOf: store.directory(for: checkpoint),
+                identities: identities
+            )
             return CaramelSpeechExecutor(runtime: runtime, plan: plan)
+        }
+
+        private var missingAssetsError: SpeechSynthesisError {
+            .missingAssets("The files of Caramel-2 are not installed. Install them with assetInstallationRequest().")
         }
 
         private var unavailableError: SpeechSynthesisError {
@@ -425,25 +440,28 @@
 
         /// Cuts a text into the segments of a ``SentenceSplitter``.
         ///
-        /// A cut inside a pause tag, which the splitter makes only in a long run of characters with no whitespace,
-        /// moves to the end of the tag.
+        /// The splitter knows nothing of pause tags. It cuts a long run of characters with no whitespace
+        /// at a count of characters, which can be inside a tag, and it does not return a part with no letter
+        /// and no digit, such as the ">" that ends a tag. So with tags, this function takes only the places
+        /// of the segments from the splitter. A segment that starts inside a tag starts after the tag,
+        /// and a segment that ends inside a tag ends after it, so every tag is whole in one segment.
         static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
             var splitter = SentenceSplitter()
             let found = splitter.add(text) + splitter.finish()
-            guard keepingPauseTags, found.count > 1 else { return found.map(\.text) }
+            guard keepingPauseTags else { return found.map(\.text) }
             let units = Array(text.utf16)
             let tags = CaramelTokenizer.pauseTagRanges(in: units)
-            var starts = found.map(\.offset)
-            for index in starts.indices.dropFirst() {
-                if let tag = tags.first(where: { $0.lowerBound < starts[index] && starts[index] < $0.upperBound }) {
-                    starts[index] = tag.upperBound
-                }
+            guard !tags.isEmpty else { return found.map(\.text) }
+            /// The end of the tag that a place is inside, or the place.
+            func afterTag(_ place: Int) -> Int {
+                tags.first { $0.lowerBound < place && place < $0.upperBound }?.upperBound ?? place
             }
             var segments: [String] = []
-            for (index, start) in starts.enumerated() {
-                let end = index + 1 < starts.count ? max(starts[index + 1], start) : units.count
-                let segment = String(decoding: units[start ..< end], as: UTF16.self)
-                if segment.contains(where: { !$0.isWhitespace }) { segments.append(segment) }
+            for segment in found {
+                let start = afterTag(segment.offset)
+                let end = afterTag(segment.offset + segment.text.utf16.count)
+                guard start < end else { continue }
+                segments.append(String(decoding: units[start ..< end], as: UTF16.self))
             }
             return segments
         }

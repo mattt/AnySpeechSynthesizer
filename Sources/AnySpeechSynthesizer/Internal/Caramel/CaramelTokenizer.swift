@@ -35,7 +35,12 @@
             var right: Int32
         }
 
-        private let vocabulary: [String: Int32]
+        /// The token of each character that the vocabulary has as a token of its own, by its Unicode scalar value.
+        ///
+        /// The keys are scalar values and not strings, because Swift strings are equal when they are
+        /// canonically equivalent: the ohm sign (U+2126) and the Greek capital omega (U+03A9) are one key
+        /// of a dictionary of strings, and they are two tokens of the file.
+        private let scalarTokens: [UInt32: Int32]
         /// For a pair of tokens, the order of its merge and the token that the merge gives.
         private let merges: [Pair: (rank: Int32, token: Int32)]
         /// The token of each byte, for a character that is not in the vocabulary.
@@ -45,39 +50,12 @@
         private struct File: Decodable {
             struct Model: Decodable {
                 var type: String
-                var vocab: [String: Int32]
-                var merges: [Merge]
                 var byte_fallback: Bool?
                 var fuse_unk: Bool?
                 var continuing_subword_prefix: String?
                 var end_of_word_suffix: String?
                 var ignore_merges: Bool?
                 var dropout: Double?
-            }
-
-            /// A merge, which the file writes as "left right" or as an array of two strings.
-            struct Merge: Decodable {
-                var left: String
-                var right: String
-
-                init(from decoder: any Decoder) throws {
-                    let container = try decoder.singleValueContainer()
-                    if let pair = try? container.decode([String].self), pair.count == 2 {
-                        (left, right) = (pair[0], pair[1])
-                    } else {
-                        let parts = try container.decode(String.self).split(
-                            separator: " ",
-                            omittingEmptySubsequences: false
-                        )
-                        guard parts.count == 2 else {
-                            throw DecodingError.dataCorruptedError(
-                                in: container,
-                                debugDescription: "A merge must have two parts."
-                            )
-                        }
-                        (left, right) = (String(parts[0]), String(parts[1]))
-                    }
-                }
             }
 
             struct Normalizer: Decodable, Equatable {
@@ -126,12 +104,61 @@
                     "The tokenizer file does not have the settings of Caramel-2's tokenizer."
                 )
             }
-            vocabulary = model.vocab
+            // The vocabulary and the merges are read with their keys as UTF-8 bytes.
+            // `JSONDecoder` gives a dictionary of Swift strings, which joins canonically equivalent keys.
+            // Foundation's own dictionary compares its string keys by their code units.
+            guard let root = try JSONSerialization.jsonObject(with: data) as? NSDictionary,
+                let fields = root["model"] as? NSDictionary,
+                let entries = fields["vocab"] as? NSDictionary,
+                let mergeList = fields["merges"] as? NSArray
+            else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The tokenizer file has no vocabulary or no merges."
+                )
+            }
+            var vocabulary: [[UInt8]: Int32] = [:]
+            vocabulary.reserveCapacity(entries.count)
+            var scalarTokens: [UInt32: Int32] = [:]
+            for (key, value) in entries {
+                guard let key = key as? NSString, let token = (value as? NSNumber)?.int32Value else {
+                    throw SpeechSynthesisError.unsupportedConfiguration(
+                        "The tokenizer file has a vocabulary entry that is not a string and a number."
+                    )
+                }
+                let text = key as String
+                vocabulary[Array(text.utf8)] = token
+                if let scalar = text.unicodeScalars.first, text.unicodeScalars.count == 1 {
+                    scalarTokens[scalar.value] = token
+                }
+            }
+            guard vocabulary.count == entries.count else {
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The tokenizer file has vocabulary entries that the package cannot tell apart."
+                )
+            }
+            self.scalarTokens = scalarTokens
+
             var merges: [Pair: (rank: Int32, token: Int32)] = [:]
-            merges.reserveCapacity(model.merges.count)
-            for (rank, merge) in model.merges.enumerated() {
-                guard let left = model.vocab[merge.left], let right = model.vocab[merge.right],
-                    let token = model.vocab[merge.left + merge.right]
+            merges.reserveCapacity(mergeList.count)
+            for (rank, merge) in mergeList.enumerated() {
+                // The file writes a merge as "left right" or as an array of two strings.
+                let parts: [String]
+                if let pair = merge as? [NSString], pair.count == 2 {
+                    parts = pair.map { $0 as String }
+                } else if let line = merge as? NSString {
+                    parts = (line as String).unicodeScalars.split(separator: " ", omittingEmptySubsequences: false)
+                        .map { String(String.UnicodeScalarView($0)) }
+                } else {
+                    parts = []
+                }
+                guard parts.count == 2 else {
+                    throw SpeechSynthesisError.unsupportedConfiguration(
+                        "The tokenizer file has a merge that does not have two parts."
+                    )
+                }
+                let (leftKey, rightKey) = (Array(parts[0].utf8), Array(parts[1].utf8))
+                guard let left = vocabulary[leftKey], let right = vocabulary[rightKey],
+                    let token = vocabulary[leftKey + rightKey]
                 else {
                     throw SpeechSynthesisError.unsupportedConfiguration(
                         "The tokenizer file has a merge whose tokens are not in its vocabulary."
@@ -141,7 +168,7 @@
             }
             self.merges = merges
             byteTokens = try (0 ..< 256).map { byte in
-                guard let token = model.vocab[String(format: "<0x%02X>", byte)] else {
+                guard let token = vocabulary[Array(String(format: "<0x%02X>", byte).utf8)] else {
                     throw SpeechSynthesisError.unsupportedConfiguration(
                         "The tokenizer file has no token for the byte \(byte)."
                     )
@@ -267,7 +294,7 @@
                 symbols.append(Symbol(token: token, previous: symbols.count - 1, next: symbols.count + 1))
             }
             for scalar in scalars {
-                if let token = vocabulary[String(scalar)] {
+                if let token = scalarTokens[scalar.value] {
                     add(token)
                 } else {
                     for byte in String(scalar).utf8 { add(byteTokens[Int(byte)]) }

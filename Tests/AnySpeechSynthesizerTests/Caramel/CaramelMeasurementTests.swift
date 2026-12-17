@@ -46,7 +46,7 @@
             _ = try CaramelTokenizer(contentsOf: directory.appending(path: CaramelCheckpoint.Path.tokenizer))
             print("measure: tokenizer load \(String(format: "%.2f", seconds(clock.now - start))) s")
             start = clock.now
-            let runtime = try await CaramelRuntime.shared(contentsOf: directory)
+            let runtime = try await CaramelFixture.installedRuntime()
             print("measure: model load \(String(format: "%.2f", seconds(clock.now - start))) s")
             print(
                 "measure: after load, MLX active \(megabytes(Memory.activeMemory)), "
@@ -59,7 +59,7 @@
         @Test(arguments: [7, 16])
         @CaramelDevice func stages(steps: Int) async throws {
             let clock = ContinuousClock()
-            let runtime = try await CaramelRuntime.shared(contentsOf: CaramelFixture.installedDirectory)
+            let runtime = try await CaramelFixture.installedRuntime()
             for round in 0 ..< 2 {
                 var start = clock.now
                 let tokens = try runtime.tokens(for: Self.texts[1], tone: "", readsPauseTags: false)

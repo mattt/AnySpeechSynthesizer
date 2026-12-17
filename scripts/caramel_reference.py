@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -44,6 +45,9 @@ TOKEN_TEXTS = [
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "The quick brown fox jumps over the lazy dog, and the five boxing wizards jump quickly.",
     "x",
+    # The Greek capital omega and the ohm sign are canonically equivalent, and they are different tokens.
+    "\u03a9",
+    "\u2126",
 ]
 
 # The texts of the small tokenizer also have characters that its vocabulary lacks.
@@ -62,6 +66,7 @@ SMALL_CORPUS = [
     "hello there, this is a test of the thing",
     "one two three, one two three",
     "it is what it is, and that is that",
+    "an \u03a9 is not an \u2126, and an \u2126 is not an \u03a9",
 ] * 4
 
 DUMP_CASES = [
@@ -231,7 +236,9 @@ def command_fixtures(arguments) -> None:
     write_json(output / "time-embeddings.json", embeddings)
 
     # The configuration, so that a test can build the model's structure without the model's files.
-    write_json(output / "config.json", configuration)
+    # The file is a copy with no change.
+    shutil.copyfile(weights / "config.json", output / "config.json")
+    print(f"copied {output / 'config.json'} ({(output / 'config.json').stat().st_size} bytes)")
 
     write_json(output / "weight-shapes.json", {
         "model": safetensors_header(weights / "model.safetensors"),

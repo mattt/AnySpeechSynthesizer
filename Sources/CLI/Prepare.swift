@@ -31,14 +31,15 @@ struct Prepare: CancellableCommand {
         // and a cancellation of this task reaches the installation directly.
         try await withThrowingDiscardingTaskGroup { group in
             group.addTask {
-                // Report only while the count changes, so a file from the cache prints nothing.
+                // The count is of bytes in the cache, before their verification: a file from the cache counts at once.
+                // Report only while the count changes.
                 var reported: Int64 = 0
                 while (try? await Task.sleep(for: .seconds(1))) != nil {
                     let completed = request.progress.completedUnitCount
                     guard completed != reported else { continue }
                     reported = completed
                     let megabytes = (completed / 1_000_000, request.progress.totalUnitCount / 1_000_000)
-                    FileHandle.standardError.write(Data("Downloaded \(megabytes.0) of \(megabytes.1) MB\n".utf8))
+                    FileHandle.standardError.write(Data("Prepared \(megabytes.0) of \(megabytes.1) MB\n".utf8))
                 }
             }
             try await request.downloadAndInstall()

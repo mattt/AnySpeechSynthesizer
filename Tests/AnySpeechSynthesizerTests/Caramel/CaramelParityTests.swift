@@ -1,9 +1,31 @@
 #if MLX
+    import AVFAudio
     import Foundation
     import MLX
     import Testing
 
     @testable import AnySpeechSynthesizer
+
+    /// A run that asks for the comparison fails when it cannot compare.
+    ///
+    /// The tests of the comparison are disabled without the files or the index, and a disabled test passes.
+    /// This test is enabled by the request alone, so a malformed or empty index is a failure and not a skip.
+    @Suite(.enabled(if: CaramelParity.isRequested))
+    struct CaramelParityRequestTests {
+        @Test func requestedComparisonHasItsFilesAndItsCases() throws {
+            #expect(CaramelFixture.isInstalled, "The model's files are not installed. Run: mise run prepare:caramel")
+            let index = try CaramelParity.readIndex()
+            #expect(index.revision == CaramelCheckpoint.caramel2.revision)
+            #expect(!index.cases.isEmpty)
+            let directory = try #require(CaramelParity.directory)
+            for item in index.cases {
+                #expect(!item.ids.isEmpty && item.patchCount > 0 && item.sampleCount > 0)
+                #expect(
+                    FileManager.default.fileExists(atPath: directory.appending(path: "\(item.name).safetensors").path)
+                )
+            }
+        }
+    }
 
     /// Compares the port with tensors that Caramel-2's Python code wrote for whole runs.
     ///
@@ -19,7 +41,7 @@
             let tokens = try runtime.tokens(for: item.text, tone: item.toneDescription, readsPauseTags: true)
             #expect(tokens == item.ids)
             let voice = try #require(runtime.voices[item.voice])
-            let plan = CaramelAcousticModel.plan(
+            let plan = try CaramelAcousticModel.plan(
                 tokenCount: tokens.count,
                 voiceLength: voice.length,
                 maximumLength: runtime.configuration.maximumLength
@@ -47,7 +69,7 @@
         @CaramelDevice func prefillIsClose(name: String) async throws {
             let (runtime, item, tensors) = try await CaramelParity.load(name)
             let voice = try #require(runtime.voices[item.voice])
-            let prefill = runtime.model.prefill(tokens: item.ids, voice: voice)
+            let prefill = try runtime.model.prefill(tokens: item.ids, voice: voice)
             let hidden = CaramelParity.compare(prefill.hidden, try CaramelParity.tensor("prefill.lm_h", in: tensors))
             let residual = CaramelParity.compare(
                 prefill.residual,
@@ -192,13 +214,32 @@
             )
             var frameCount = 0
             var pieceCount = 0
+            var samples: [Float] = []
             for try await audio in stream {
                 #expect(audio.samples.sampleRate == 48_000)
                 #expect(audio.samples.channelCount == 1)
                 #expect(audio.wordMarkers == nil)
+                #expect(audio.framePosition == AVAudioFramePosition(frameCount))
                 frameCount += audio.samples.frameCount
                 pieceCount += 1
+                samples += audio.samples.channels[0]
             }
+            // The pieces are the samples of the sentences' runs in order.
+            // Pieces in another order have the same length, spectrum, and level, so this compares samples.
+            let plan = try CaramelPlan(
+                request: SpeechSynthesisRequest(
+                    text: .caramel(item.text),
+                    voice: SpeechSynthesizer.Voice(id: item.voice),
+                    options: options,
+                    delivery: .incremental
+                ),
+                capabilities: CaramelSpeechSynthesisModel().capabilities
+            )
+            #expect(plan.steps == item.steps)
+            let direct = try await CaramelFixture.installedRuntime().directSamples(of: plan)
+            let order = CaramelRuntime.relativeDifference(samples, direct)
+            print("parity: \(name) public stream against the runs in order: \(order)")
+            #expect(order <= CaramelParity.Tolerance.sameRun)
             let segments = CaramelPlan.segments(of: item.text, keepingPauseTags: true)
             print(
                 "parity: \(name) public stream: \(frameCount) samples in \(pieceCount) pieces, \(segments.count) runs"
@@ -227,6 +268,8 @@
             static let logSpectralDistance: Float = 3
             /// The audio of a whole run: the difference of the levels, in decibels.
             static let levelDifference: Float = 2
+            /// The samples of the public stream and of the same runs made directly, as a part of the peak.
+            static let sameRun: Float = 1e-3
         }
 
         struct Item: Decodable, Sendable {
@@ -283,10 +326,18 @@
             ProcessInfo.processInfo.environment["CARAMEL_PARITY_DIR"].map { URL(fileURLWithPath: $0) }
         }
 
-        static let index: Index? = directory.flatMap { directory in
-            (try? Data(contentsOf: directory.appending(path: "cases.json")))
-                .flatMap { try? JSONDecoder().decode(Index.self, from: $0) }
+        static let index: Index? = try? readIndex()
+
+        /// Reads the index of the reference tensors.
+        ///
+        /// - Throws: An error when the environment names no directory, or the index is absent or malformed.
+        static func readIndex() throws -> Index {
+            let directory = try #require(directory)
+            return try JSONDecoder().decode(Index.self, from: Data(contentsOf: directory.appending(path: "cases.json")))
         }
+
+        /// Whether the environment asks for the comparison: it enables the tests and names the reference tensors.
+        static var isRequested: Bool { shouldRunCaramelTests && directory != nil }
 
         static var isEnabled: Bool {
             shouldRunCaramelTests && CaramelFixture.isInstalled && index != nil
@@ -302,7 +353,7 @@
         @CaramelDevice static func load(_ name: String) async throws -> (CaramelRuntime, Item, [String: MLXArray]) {
             let item = try item(name)
             let directory = try #require(directory)
-            let runtime = try await CaramelRuntime.shared(contentsOf: CaramelFixture.installedDirectory)
+            let runtime = try await CaramelFixture.installedRuntime()
             // The tests of a run follow each other, so the hold keeps one copy of the weights for all of them.
             CaramelRuntime.hold(runtime)
             let tensors = try loadArrays(url: directory.appending(path: "\(name).safetensors"))

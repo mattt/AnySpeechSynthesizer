@@ -28,6 +28,28 @@
             }
         }
 
+        /// Characters that are equal in Unicode's canonical sense, and are different tokens of the file.
+        ///
+        /// The ohm sign (U+2126) and the Greek capital omega (U+03A9) are equal as Swift strings.
+        @Test(.enabled(if: CaramelFixture.isInstalled))
+        func installedTokenizerKeepsEquivalentCharactersApart() throws {
+            let file = CaramelFixture.installedDirectory.appending(path: CaramelCheckpoint.Path.tokenizer)
+            let tokenizer = try CaramelTokenizer(contentsOf: file)
+            #expect(try tokenizer.encode("\u{03A9}", readsPauseTags: false) == [1, 59320, 62804])
+            #expect(try tokenizer.encode("\u{2126}", readsPauseTags: false) == [1, 59320, 70453])
+        }
+
+        /// The same for the small tokenizer, whose vocabulary has both characters.
+        @Test func smallTokenizerKeepsEquivalentCharactersApart() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            let omega = try tokenizer.encode("\u{03A9}", readsPauseTags: false)
+            let ohm = try tokenizer.encode("\u{2126}", readsPauseTags: false)
+            #expect(omega != ohm)
+            let cases = try CaramelFixture.decode([CaramelFixture.TokenCase].self, from: "small-token-ids.json")
+            #expect(cases.contains { $0.text == "\u{03A9}" && $0.ids == omega })
+            #expect(cases.contains { $0.text == "\u{2126}" && $0.ids == ohm })
+        }
+
         @Test func pauseTagsAreTokensOnlyWhenTheCallerAsks() throws {
             let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
             let pauses = Set(CaramelTokenizer.pauseTokens.map(\.token))

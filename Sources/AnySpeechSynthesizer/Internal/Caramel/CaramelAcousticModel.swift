@@ -330,13 +330,24 @@
 
         /// The sizes of a run with a number of text tokens after a voice prefix, as in `_prepare_prefix`.
         ///
+        /// The original does not check that the text fits the model. A longer text would index past the
+        /// rotation table, so this function refuses it.
+        ///
         /// - Returns: The positions that the prefix fills, the most patches, and the size of each cache.
+        /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/invalidText``
+        ///   when the voice, the tokens, and one patch do not fit the model's positions.
         static func plan(
             tokenCount: Int,
             voiceLength: Int,
             maximumLength: Int
-        ) -> (prefixLength: Int, patchLimit: Int, cacheLength: Int) {
+        ) throws -> (prefixLength: Int, patchLimit: Int, cacheLength: Int) {
             let prefixLength = voiceLength + tokenCount
+            guard prefixLength + 1 <= maximumLength else {
+                throw SpeechSynthesisError.invalidText(
+                    "A run of the text has \(tokenCount) tokens. With the voice, the model reads at most "
+                        + "\(maximumLength - voiceLength - 1) tokens in one run."
+                )
+            }
             var patchLimit = min(4096, 6 * (tokenCount - 1) + 10)
             var cacheLength = 512
             while cacheLength < prefixLength + patchLimit + 4 { cacheLength *= 2 }
@@ -350,8 +361,8 @@
         /// - Parameters:
         ///   - tokens: The tokens of the text, with the token that starts the audio at the end.
         ///   - voice: The caches of the voice's prefix.
-        func prefill(tokens: [Int32], voice: CaramelVoice) -> Prefill {
-            let (prefixLength, patchLimit, cacheLength) = Self.plan(
+        func prefill(tokens: [Int32], voice: CaramelVoice) throws -> Prefill {
+            let (prefixLength, patchLimit, cacheLength) = try Self.plan(
                 tokenCount: tokens.count,
                 voiceLength: voice.length,
                 maximumLength: configuration.maximumLength

@@ -145,6 +145,37 @@
             #expect(cut.allSatisfy { $0.hasPrefix("<p:900>") && $0.hasSuffix("<p:900>") && $0.count.isMultiple(of: 7) })
         }
 
+        /// A cut of a long run of characters never divides a pause tag, also when the tag ends the text.
+        @Test func planKeepsAFinalPauseTagAtEveryCut() throws {
+            let tokenizer = try CaramelTokenizer(data: CaramelFixture.data("small-tokenizer.json"))
+            // The splitter cuts a run with no whitespace at 300 characters, so each count puts the cut
+            // at another place in the tag, before it, or after it.
+            for count in 290 ... 301 {
+                for tag in ["<p:200>", "<p:500>", "<p:900>"] {
+                    let text = String(repeating: "a", count: count) + tag
+                    let segments = CaramelPlan.segments(of: text, keepingPauseTags: true)
+                    #expect(segments.joined() == text, "\(count) characters")
+                    #expect(segments.count { $0.contains(tag) } == 1, "\(count) characters")
+                    let last = try tokenizer.encode(try #require(segments.last), readsPauseTags: true)
+                    let token = CaramelTokenizer.pauseTokens.first { $0.tag == tag }?.token
+                    #expect(last.last == token, "\(count) characters and \(tag)")
+                }
+            }
+            // The case of the review: 294 characters, and then a tag that the cut divides before its last character.
+            let segments = CaramelPlan.segments(
+                of: String(repeating: "a", count: 294) + "<p:500>",
+                keepingPauseTags: true
+            )
+            #expect(try tokenizer.encode(try #require(segments.last), readsPauseTags: true).last == 73443)
+            // A tag in the middle of a long run, at each place of the cut.
+            for count in 290 ... 301 {
+                let text = String(repeating: "a", count: count) + "<p:900>" + String(repeating: "b", count: 20)
+                let segments = CaramelPlan.segments(of: text, keepingPauseTags: true)
+                #expect(segments.joined() == text)
+                #expect(segments.count { $0.contains("<p:900>") } == 1)
+            }
+        }
+
         #if os(macOS) && arch(arm64)
             /// A model whose files are not in the cache is unavailable, makes no executor, and downloads nothing.
             @Test func modelWithoutFilesMakesNoExecutor() async throws {
@@ -244,6 +275,98 @@
                 #expect(store.status(of: checkpoint) == .installed)
                 #expect(server.downloadCount(of: "vocoder.safetensors") == 2)
                 #expect(server.downloadCount(of: "model.safetensors") == 1)
+            }
+        }
+
+        /// A snapshot whose link names the blob of another file loses the link only.
+        /// The blob stays, and another snapshot that links to it can still read its file.
+        @Test func brokenLinkIsRemovedWithoutTheBlobOfAnotherFile() async throws {
+            try await withTemporaryDirectory { root in
+                let server = StubModelServer(files: files)
+                let store = server.makeStore(root: root)
+                let good = CaramelTiny.checkpoint(for: files)
+                try await store.install(good)
+                let model = try #require(good.files.first { $0.path == "model.safetensors" })
+                let modelBlob = store.fileURL(for: model, of: good).resolvingSymlinksInPath()
+
+                // A second revision, whose entry for the configuration links to the blob of the weights.
+                var broken = good
+                broken.revision = "89abcdef0123456789abcdef0123456789abcdef"
+                let configuration = try #require(broken.files.first { $0.path == "config.json" })
+                let link = store.fileURL(for: configuration, of: broken)
+                try FileManager.default.createDirectory(
+                    at: link.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createSymbolicLink(at: link, withDestinationURL: modelBlob)
+
+                await #expect {
+                    try await store.install(broken)
+                } throws: { error in
+                    (error as? SpeechSynthesisError)?.kind == .assetVerificationFailed
+                }
+                #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == nil)
+                #expect(FileManager.default.fileExists(atPath: modelBlob.path))
+                #expect(store.status(of: good) == .installed)
+                #expect(try Data(contentsOf: store.fileURL(for: model, of: good)) == files["model.safetensors"])
+
+                // The next installation downloads the configuration, and both revisions are installed.
+                try await store.install(broken)
+                #expect(store.status(of: broken) == .installed)
+                #expect(store.status(of: good) == .installed)
+            }
+        }
+
+        /// A blob with the right name and wrong contents is removed with its link, and downloaded again.
+        @Test func blobWithWrongContentsIsRemovedAndDownloadedAgain() async throws {
+            try await withTemporaryDirectory { root in
+                let server = StubModelServer(files: files)
+                let store = server.makeStore(root: root)
+                let checkpoint = CaramelTiny.checkpoint(for: files)
+                try await store.install(checkpoint)
+                let voices = try #require(checkpoint.files.first { $0.path == "voices.safetensors" })
+                let blob = store.fileURL(for: voices, of: checkpoint).resolvingSymlinksInPath()
+                #expect(blob.lastPathComponent == voices.sha256)
+                var contents = try Data(contentsOf: blob)
+                contents[7] ^= 0xFF
+                try contents.write(to: blob)
+                #expect(store.status(of: checkpoint) == .missing)
+
+                await #expect(throws: SpeechSynthesisError.self) { try await store.install(checkpoint) }
+                #expect(!FileManager.default.fileExists(atPath: blob.path))
+                try await store.install(checkpoint)
+                #expect(store.status(of: checkpoint) == .installed)
+                #expect(server.downloadCount(of: "voices.safetensors") == 2)
+            }
+        }
+
+        /// A file that is replaced after its digest, while the store hashes the other files, is not recorded.
+        @Test(arguments: ["config.json", "voices.safetensors", "model.safetensors"])
+        func fileReplacedDuringVerificationIsNotRecorded(path: String) async throws {
+            try await withTemporaryDirectory { root in
+                let server = StubModelServer(files: files)
+                let store = server.makeStore(root: root, markers: "other-markers")
+                let checkpoint = CaramelTiny.checkpoint(for: files)
+                // Another store downloads the files, so this one has files to verify and no record of them.
+                try await server.makeStore(root: root).install(checkpoint)
+                let file = try #require(checkpoint.files.first { $0.path == path })
+                let location = store.fileURL(for: file, of: checkpoint)
+                await #expect {
+                    try await store.verifyAndRecord(checkpoint) {
+                        // A file with the same bytes, but not the file that was hashed.
+                        let copy = root.appending(path: "copy")
+                        try Data(contentsOf: location).write(to: copy)
+                        try FileManager.default.removeItem(at: location)
+                        try FileManager.default.moveItem(at: copy, to: location)
+                    }
+                } throws: { error in
+                    (error as? SpeechSynthesisError)?.kind == .assetVerificationFailed
+                }
+                #expect(store.status(of: checkpoint) == .missing)
+                #expect(store.verifiedIdentities(of: checkpoint) == nil)
+                // The files are good, so a second verification records them.
+                try await store.verifyAndRecord(checkpoint)
+                #expect(store.verifiedIdentities(of: checkpoint)?.count == checkpoint.files.count)
             }
         }
 

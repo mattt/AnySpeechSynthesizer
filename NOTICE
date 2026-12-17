@@ -36,9 +36,6 @@ only with the MLX package trait:
   the loop that makes the patches of a run from CaramelEngine in caramel.py.
 - Models/CaramelSpeechSynthesisModel.swift copies the descriptions of the six
   tones, the default seed, and the default numbers of steps from caramel.py.
-- Internal/Caramel/CaramelAssetStore.swift copies the repository, the
-  revision, and the name, size, and SHA-256 digest of each of the five files
-  from the records of the Hugging Face repository.
 
 Changes from the original: the code is rewritten in Swift for MLX Swift; the
 byte-pair encoder is new code that replaces the tokenizers package; a run
@@ -48,14 +45,23 @@ loudness mastering is ported, so the code that makes four takes, scores them,
 and masters the audio is not included.
 Each adapted file starts with a notice that states its source and its changes.
 
+Internal/Caramel/CaramelAssetStore.swift is not adapted code. It is new code
+that names the Hugging Face repository, the revision, and the path, the size,
+the SHA-256 digest, and the Git blob identifier of each of the five files.
+These values are facts about the repository, and they come from its records.
+
 scripts/caramel_reference.py imports caramel.py, which it does not contain,
 and repeats the statements of CaramelEngine._patches to record their values.
 The files in Tests/AnySpeechSynthesizerTests/Caramel/Fixtures hold values
-that this script computed with caramel.py, and config.json there is a copy of
-Caramel-2's config.json.
+that this script computed with caramel.py. The file config.json there is an
+unchanged copy of Caramel-2's config.json at the revision above.
 
 The model weights are not part of this repository. The code downloads them
 from https://huggingface.co/naklecha/caramel-2 when an application asks for
 them. They are under the Apache License, Version 2.0, with the notice above.
 An application that distributes the weights, or a changed copy of them,
 must include that license and that notice.
+
+An application that is built with the MLX package trait contains the adapted
+code above in compiled form. It must include the license and the notice above
+with the application, also when its users download the weights themselves.

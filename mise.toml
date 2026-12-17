@@ -42,7 +42,7 @@ run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --trait
 description = "Compare the Caramel-2 port with tensors from Caramel-2's Python code (needs the model's files from prepare:caramel; downloads nothing but what reference:caramel does)"
 depends = ["reference:caramel"]
 env = { ENABLE_MLX_TESTS = "1", ENABLE_CARAMEL_TESTS = "1", CARAMEL_PARITY_DIR = "{{config_root}}/.build/caramel-parity" }
-run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX --filter CaramelParityTests"
+run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX --filter CaramelParity"
 
 [tasks."reference:caramel"]
 description = "Run Caramel-2's Python code and write reference tensors into .build/caramel-parity, which Git ignores (downloads the code, 60 KB, and its Python packages, about 380 MB, into a temporary directory, unless the tensors are current)"

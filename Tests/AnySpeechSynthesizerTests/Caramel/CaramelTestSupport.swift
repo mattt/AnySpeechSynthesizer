@@ -12,6 +12,12 @@
     /// They need the model's files in the Hugging Face cache, and they download nothing.
     let shouldRunCaramelTests = ProcessInfo.processInfo.environment["ENABLE_CARAMEL_TESTS"] == "1"
 
+    /// The parent of the suites that compute on the GPU with random weights.
+    ///
+    /// The suites run one test at a time, because MLX's memory counters and its cache limit are for the process.
+    /// Set `ENABLE_MLX_TESTS=1` to run them. They download nothing.
+    @Suite(.serialized, .enabled(if: shouldRunMLXTests)) struct CaramelGPUTests {}
+
     /// The values that `scripts/caramel_reference.py fixtures` wrote from Caramel-2's Python code.
     enum CaramelFixture {
         static func url(_ name: String) throws -> URL {
@@ -41,6 +47,16 @@
         static var isInstalled: Bool {
             CaramelAssetStore.shared.status(of: .caramel2) == .installed
         }
+
+        /// The identities of the installed files, as the store verified them.
+        static var installedIdentities: [String: CaramelAssetStore.FileIdentity] {
+            get throws { try #require(CaramelAssetStore.shared.verifiedIdentities(of: .caramel2)) }
+        }
+
+        /// The runtime of the installed files.
+        static func installedRuntime() async throws -> CaramelRuntime {
+            try await CaramelRuntime.shared(contentsOf: installedDirectory, identities: installedIdentities)
+        }
     }
 #endif
 
@@ -48,6 +64,38 @@
     import CryptoKit
     import MLX
     import Synchronization
+
+    extension CaramelRuntime {
+        /// The samples of a plan's runs, in order, from the runtime's own functions.
+        ///
+        /// The vocoder decodes each run in one call, and not in pieces with a state as the executor does.
+        /// So the samples show whether the executor returns its pieces whole and in order.
+        func directSamples(of plan: CaramelPlan) throws -> [Float] {
+            var samples: [Float] = []
+            for segment in plan.segments {
+                let tokens = try tokens(for: segment, tone: plan.tone, readsPauseTags: plan.readsPauseTags)
+                var generation = try makeGeneration(
+                    tokens: tokens,
+                    voice: plan.voice,
+                    seed: plan.seed,
+                    stepCount: plan.steps
+                )
+                var patches: [MLXArray] = []
+                while let patch = nextPatch(of: &generation) { patches.append(patch) }
+                var none: CaramelVocoder.StreamState?
+                samples += vocoder.decode(concatenated(patches, axis: 1), state: &none)
+            }
+            return samples
+        }
+
+        /// The greatest difference of two signals, as a part of the greatest value of the second.
+        nonisolated static func relativeDifference(_ value: [Float], _ reference: [Float]) -> Float {
+            guard value.count == reference.count else { return .infinity }
+            let peak = reference.reduce(0) { max($0, abs($1)) }
+            let difference = zip(value, reference).reduce(0) { max($0, abs($1.0 - $1.1)) }
+            return difference / max(peak, .leastNormalMagnitude)
+        }
+    }
 
     /// An in-memory Hugging Face host that `URLProtocol` reaches, with a host name of its own.
     ///

@@ -410,7 +410,7 @@ The port is of revision `c9d3330b16626cbbf49339387c67386326aed792`.
 
 | | |
 | --- | --- |
-| Audio | Mono at 48 kHz, in pieces of 320 ms |
+| Audio | Mono at 48 kHz, in pieces of 320 ms; the last piece of a sentence can be 160 ms |
 | Voices | `caramel-2-female` (the default) and `caramel-2-male` |
 | Markup | Plain text, and text with pause tags |
 | Rate and pitch | One speed and one pitch; the model ignores `rate` and `pitch` |
@@ -424,8 +424,9 @@ from [`naklecha/caramel-2`](https://huggingface.co/naklecha/caramel-2).
 It throws if the hardware cannot run the model.
 Call `downloadAndInstall()` to fetch the pinned revision,
 verify the size and SHA-256 digest of each file, and record verification.
-The request's progress counts bytes of all five files.
-It verifies existing cached files without downloading them again.
+The request's progress counts the bytes of all five files that are in the cache,
+before their verification.
+A file that another tool cached counts at once, and it is verified without a second download.
 
 Other tools can share the Hugging Face cache.
 Set `HF_HUB_CACHE` to choose the cache directory.
@@ -471,10 +472,16 @@ try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it.")
 #### Streaming
 
 The model makes each piece of audio when the synthesizer asks for it.
-A stream or playback uses 7 sampling steps for each piece,
+The model makes audio in patches of 160 ms, and a piece is two patches.
+The last piece of a sentence has one patch when the sentence has an odd number of them.
+A stream or playback uses 7 sampling steps for each patch,
 and a file or a single value uses 16, as `stream` and `generate` do in Cloudy's code.
-Cancellation takes effect after the patch in progress, which is 160 ms of audio.
+Cancellation takes effect after the patch in progress.
+
 The model runs one request at a time; a second request waits for the first.
+A request keeps its turn from its first piece until it returns its last piece or is released.
+The model makes a piece only when the synthesizer reads it,
+so a stream that the app stops reading, and still holds, keeps the other requests waiting.
 
 #### What this version does not do
 
@@ -504,7 +511,9 @@ Cloudy's Python code took 0.64 to 0.68 s for 1 s of audio with 7 steps on the sa
 
 The loaded weights use 2.3 GB.
 Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.1 GB.
-Runs share the loaded weights, which stay loaded for 30 seconds after the last run.
+Runs share the loaded weights.
+The weights stay loaded for 30 seconds after the last request is released,
+which can be later than the end of its audio.
 While the weights are loaded, the package limits MLX's process-wide cache of freed GPU buffers
 to 256 MiB, as Cloudy's code does, unless the limit is already lower.
 It restores the previous limit afterward unless the app has set another one.
@@ -539,10 +548,15 @@ Most errors were the same words in both, such as "quit" for "quick".
 #### License
 
 Caramel-2's code and weights are under the Apache License, Version 2.0.
-Show the model's `attribution` in your app's acknowledgments.
+An app built with the `MLX` trait contains this port of Caramel-2's code in compiled form.
+Such an app distributes a work derived from that code, also when its users download the weights.
+Include the text of the Apache License and the attribution in this package's [NOTICE](NOTICE) file
+with the app, for example in its acknowledgments.
+The model's `attribution` holds the same attribution.
+
 The package downloads the weights and doesn't contain them.
-An app that bundles the weights or hosts a copy distributes them,
-and must include Caramel-2's `LICENSE` and `NOTICE` files.
+An app that bundles the weights or hosts a copy also distributes the weights,
+and must include Caramel-2's `LICENSE` and `NOTICE` files with them.
 
 ### Custom models
 

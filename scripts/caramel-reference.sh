@@ -20,6 +20,7 @@
 # which the script removes when it ends. Nothing is installed outside that directory.
 # Python runs with -I, so that it does not import from the current directory or the user's site.
 #
+# The script reads the cache that HF_HUB_CACHE or HF_HOME names, as the package does.
 # CARAMEL_WEIGHTS_DIR names another directory with the model's five files.
 set -euo pipefail
 
@@ -63,7 +64,7 @@ esac
 
 # The dump records the digests of the scripts that wrote it. A dump of other scripts is written again.
 stamp="$(sha256_of "${reference}") $(sha256_of "$0")"
-if [[ "${command}" == "dump" && -f "${output}/cases.json" && -f "${output}/stamp" ]]; then
+if [[ "${command}" == "dump" && -s "${output}/cases.json" && -f "${output}/stamp" ]]; then
     if [[ "$(cat "${output}/stamp")" == "${stamp}" ]]; then
         echo "The reference tensors in ${output} are current."
         exit 0
@@ -75,7 +76,9 @@ if ! command -v uv >/dev/null 2>&1; then
     exit 1
 fi
 
-weights="${CARAMEL_WEIGHTS_DIR:-${HF_HOME:-${HOME}/.cache/huggingface}/hub/models--naklecha--caramel-2/snapshots/${revision}}"
+# The cache is the one that the package uses: HF_HUB_CACHE, or hub under HF_HOME, or ~/.cache/huggingface/hub.
+hub="${HF_HUB_CACHE:-${HF_HOME:-${HOME}/.cache/huggingface}/hub}"
+weights="${CARAMEL_WEIGHTS_DIR:-${hub}/models--naklecha--caramel-2/snapshots/${revision}}"
 for file in config.json tokenizer.json model.safetensors vocoder.safetensors voices.safetensors; do
     if [[ ! -f "${weights}/${file}" ]]; then
         echo "error: ${weights}/${file} not found. Run: mise run prepare:caramel" >&2

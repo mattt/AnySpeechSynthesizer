@@ -87,13 +87,26 @@
 
         let configuration: CaramelConfiguration
         let tokenizer: CaramelTokenizer
-        let model: CaramelAcousticModel
-        let vocoder: CaramelVocoder
-        let voices: [String: CaramelVoice]
 
-        /// The two steps of a run. MLX compiles each once for the shapes of its inputs.
-        private let flowStep: ([MLXArray]) -> [MLXArray]
-        private let autoregressiveStep: ([MLXArray]) -> [MLXArray]
+        /// The parts of the runtime that hold arrays of MLX.
+        ///
+        /// They are in one value, so that the deinitializer can release them before it clears MLX's cache.
+        private struct Parts {
+            let model: CaramelAcousticModel
+            let vocoder: CaramelVocoder
+            let voices: [String: CaramelVoice]
+            /// The two steps of a run. MLX compiles each once for the shapes of its inputs.
+            let flowStep: ([MLXArray]) -> [MLXArray]
+            let autoregressiveStep: ([MLXArray]) -> [MLXArray]
+            var schedules: [Int: PreparedSchedule] = [:]
+        }
+
+        /// The parts, which are `nil` only in the deinitializer.
+        private var parts: Parts?
+
+        var model: CaramelAcousticModel { parts!.model }
+        var vocoder: CaramelVocoder { parts!.vocoder }
+        var voices: [String: CaramelVoice] { parts!.voices }
 
         /// A schedule with its values as arrays, so that a step takes them as inputs.
         struct PreparedSchedule {
@@ -105,8 +118,6 @@
             /// The length of each step in time, as a float32 scalar.
             let timeSteps: [MLXArray]
         }
-
-        private var schedules: [Int: PreparedSchedule] = [:]
 
         /// Creates a runtime from loaded parts.
         ///
@@ -121,17 +132,16 @@
         ) {
             self.configuration = configuration
             self.tokenizer = tokenizer
-            self.model = model
-            self.vocoder = vocoder
-            self.voices = voices
             sampleRate = Double(configuration.sampleRate)
-            if compiles {
-                flowStep = compile(inputs: [], outputs: []) { model.flowStep($0) }
-                autoregressiveStep = compile(inputs: [], outputs: []) { model.autoregressiveStep($0) }
-            } else {
-                flowStep = { model.flowStep($0) }
-                autoregressiveStep = { model.autoregressiveStep($0) }
-            }
+            parts = Parts(
+                model: model,
+                vocoder: vocoder,
+                voices: voices,
+                flowStep: compiles ? compile(inputs: [], outputs: []) { model.flowStep($0) } : { model.flowStep($0) },
+                autoregressiveStep: compiles
+                    ? compile(inputs: [], outputs: []) { model.autoregressiveStep($0) }
+                    : { model.autoregressiveStep($0) }
+            )
             BufferCacheLimit.acquire()
         }
 
@@ -191,13 +201,17 @@
         // The last owner can be on any thread.
         // An isolated deinitializer releases the compiled functions and the weights on the thread of `CaramelDevice`,
         // where MLX traced the functions.
+        // It releases them before it clears MLX's cache. Swift releases stored properties after the body
+        // of a deinitializer, so without this order the buffers of the weights would go into the cache
+        // after it was cleared, and stay there.
         isolated deinit {
+            parts = nil
             BufferCacheLimit.release()
         }
 
         /// Returns the schedule for a number of steps, with the time embeddings that the estimator computes once.
         func schedule(stepCount: Int) -> PreparedSchedule {
-            if let prepared = schedules[stepCount] { return prepared }
+            if let prepared = parts?.schedules[stepCount] { return prepared }
             let schedule = CaramelSchedule(stepCount: stepCount)
             let table = model.estimator.timeTable(schedule.times)
             let prepared = PreparedSchedule(
@@ -207,7 +221,7 @@
                 timeSteps: schedule.timeSteps.map { MLXArray($0) }
             )
             eval(prepared.timeEmbeddings + prepared.weights + prepared.timeSteps)
-            schedules[stepCount] = prepared
+            parts?.schedules[stepCount] = prepared
             return prepared
         }
 
@@ -244,7 +258,8 @@
         ///   - voice: The identifier of a voice.
         ///   - noise: Noise in place of the run's own, for a comparison with the original.
         /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/voiceNotFound``
-        ///   for a voice that the file of the voices does not have.
+        ///   for a voice that the file of the voices does not have, or of the kind
+        ///   ``SpeechSynthesisError/Kind/invalidText`` for more tokens than the model reads in one run.
         func makeGeneration(
             tokens: [Int32],
             voice: String,
@@ -255,8 +270,8 @@
             guard let voice = voices[voice] else {
                 throw SpeechSynthesisError.voiceNotFound("Caramel-2 has no voice with the identifier \(voice).")
             }
-            return Device.withDefaultDevice(.gpu) {
-                let prefill = model.prefill(tokens: tokens, voice: voice)
+            return try Device.withDefaultDevice(.gpu) {
+                let prefill = try model.prefill(tokens: tokens, voice: voice)
                 let noise = noise ?? self.noise(seed: seed, patchCount: prefill.patchLimit)
                 let previous = MLXArray.zeros(
                     [1, configuration.patchSize, configuration.featureSize],
@@ -283,6 +298,7 @@
         /// - Returns: A patch with the shape `[1, patchSize, featureSize]`.
         func nextPatch(of generation: inout CaramelGeneration) -> MLXArray? {
             guard !generation.isFinished else { return nil }
+            let (flowStep, autoregressiveStep) = (parts!.flowStep, parts!.autoregressiveStep)
             return Device.withDefaultDevice(.gpu) {
                 let schedule = generation.schedule
                 let conditions = model.flowConditions(hidden: generation.hidden, residual: generation.residual)
@@ -420,6 +436,8 @@
 
         private static let state = Mutex(State())
 
+        static var userCount: Int { state.withLock { $0.users } }
+
         static func acquire() {
             state.withLock { state in
                 state.users += 1
@@ -453,13 +471,13 @@
             let load = SharedWork<CaramelRuntime>()
         }
 
-        /// A directory of files: its location and the identity of the weight file that is there.
+        /// A directory of files: its location and the identities of the five files as they were verified.
         ///
-        /// The identity is part of the key, so that a file which replaces another at the same location,
-        /// while a run still uses the first, gets a runtime of its own.
+        /// The identities are part of the key, so that files which replace others at the same location,
+        /// while a run still uses the first, get a runtime of their own.
         private struct Key: Hashable {
             let directory: URL
-            let identity: CaramelAssetStore.FileIdentity?
+            let identities: [String: CaramelAssetStore.FileIdentity]
         }
 
         private nonisolated static let entries = Mutex<[Key: Entry]>([:])
@@ -478,16 +496,23 @@
         /// Callers that ask for files that are not loaded share one load, and they wait for it without a lock.
         /// Cancelling one caller ends its wait; the load stops when no caller waits for it.
         ///
+        /// The load reads the files by their paths, some time after the store compared them with its record.
+        /// So the function compares the identity of each file with the verified one before the load and after it.
+        /// A file that was replaced in between, such as the file of the voices, never reaches a runtime.
+        ///
         /// - Parameters:
         ///   - directory: The directory of the five files.
+        ///   - identities: The identity of each file as the store verified it, by its path.
         ///   - load: Loads the files. Tests replace it.
         /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/assetVerificationFailed``
-        ///   when the weight file at the location changes during the load, or the error of the load.
+        ///   when a file at the location is not the verified one before or after the load, or the error of the load.
         nonisolated static func shared(
             contentsOf directory: URL,
+            identities: [String: CaramelAssetStore.FileIdentity],
             load: @escaping @Sendable (URL) async throws -> CaramelRuntime = load(contentsOf:)
         ) async throws -> CaramelRuntime {
-            let key = key(for: directory)
+            let directory = directory.resolvingSymlinksInPath().standardizedFileURL
+            let key = Key(directory: directory, identities: identities)
             let work = entries.withLock { entries in
                 // Remove the entries of earlier files at this location that nothing uses.
                 for (other, entry) in entries where other.directory == key.directory && other != key {
@@ -504,13 +529,17 @@
                 // A caller that looked before it waited could miss a load that ended in between,
                 // and then load a second copy of the weights.
                 if let loaded = entries.withLock({ $0[key]?.runtime }) { return loaded }
-                let runtime = try await load(directory)
-                // The key names the file that was at the location before the load, and MLX opened the location again.
-                guard Self.key(for: directory) == key else {
-                    throw SpeechSynthesisError.assetVerificationFailed(
-                        "The files of the model in \(directory.lastPathComponent) changed while they were loaded."
-                    )
+                func check() throws {
+                    for (path, identity) in identities
+                    where CaramelAssetStore.fileIdentity(directory.appending(path: path)) != identity {
+                        throw SpeechSynthesisError.assetVerificationFailed(
+                            "The model file \(path) is not the file that was verified. Install the model's files again."
+                        )
+                    }
                 }
+                try check()
+                let runtime = try await load(directory)
+                try check()
                 entries.withLock { $0[key]?.runtime = runtime }
                 return runtime
             }
@@ -532,6 +561,18 @@
             }
         }
 
+        /// Ends every hold now, for tests. A runtime that nothing else uses is then released.
+        nonisolated static func endHolds() {
+            let released = held.withLock { held in
+                defer { held.removeAll() }
+                return held.values.map(\.runtime)
+            }
+            withExtendedLifetime(released) {}
+        }
+
+        /// The number of runtimes that exist, for tests.
+        nonisolated static var count: Int { BufferCacheLimit.userCount }
+
         /// Loads the files of a directory on ``CaramelDevice``.
         private nonisolated static func load(contentsOf directory: URL) async throws -> CaramelRuntime {
             try await CaramelRuntime(contentsOf: directory)
@@ -539,13 +580,10 @@
 
         /// Whether a runtime for a directory is loaded, for tests.
         nonisolated static func isLoaded(contentsOf directory: URL) -> Bool {
-            entries.withLock { $0[key(for: directory)]?.runtime != nil }
-        }
-
-        private nonisolated static func key(for directory: URL) -> Key {
             let directory = directory.resolvingSymlinksInPath().standardizedFileURL
-            let weights = directory.appending(path: CaramelCheckpoint.Path.model)
-            return Key(directory: directory, identity: CaramelAssetStore.fileIdentity(weights))
+            return entries.withLock { entries in
+                entries.contains { $0.key.directory == directory && $0.value.runtime != nil }
+            }
         }
     }
 

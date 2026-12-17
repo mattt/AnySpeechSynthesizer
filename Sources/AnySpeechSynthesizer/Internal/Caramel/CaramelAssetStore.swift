@@ -14,6 +14,14 @@
             var size: Int64
             /// The lowercase hexadecimal SHA-256 digest of the file.
             var sha256: String
+            /// The name of the file's blob in the Hugging Face cache when it is not the SHA-256 digest.
+            ///
+            /// The cache names a blob by the ETag of the file: the SHA-256 digest for a file in LFS,
+            /// and the Git blob identifier for another file.
+            var blob: String?
+
+            /// The name of the file's blob in the Hugging Face cache.
+            var blobName: String { blob ?? sha256 }
         }
 
         /// The Hugging Face repository, as an owner and a name.
@@ -30,7 +38,7 @@
         ///
         /// The sizes and the digests of the three weight files are those of Hugging Face's LFS records.
         /// The digests of `tokenizer.json` and `config.json` were computed from the files at this revision
-        /// on 2026-12-16.
+        /// on 2026-12-16. Those two files are not in LFS, so their blobs have the names of their Git blobs.
         static let caramel2 = CaramelCheckpoint(
             repository: "naklecha/caramel-2",
             revision: "c9d3330b16626cbbf49339387c67386326aed792",
@@ -38,12 +46,14 @@
                 File(
                     path: Path.configuration,
                     size: 4_171,
-                    sha256: "8e1d5c0363d9cc824d7ac4030c7e67234c4a518566d9ad15b9275b634d2b937e"
+                    sha256: "8e1d5c0363d9cc824d7ac4030c7e67234c4a518566d9ad15b9275b634d2b937e",
+                    blob: "8903ba49add9fe4118f1141b97dee45fc9b61028"
                 ),
                 File(
                     path: Path.tokenizer,
                     size: 3_676_772,
-                    sha256: "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20"
+                    sha256: "f8984687e4a92a3503d521396d454b7d68e9fdaab2a0288eb3536c7c1aa4bc20",
+                    blob: "41a5c2a8dba4058dd1ad73fb898abf5e4f64f0f9"
                 ),
                 File(
                     path: Path.voices,
@@ -232,17 +242,27 @@
         /// Checks the verification marker against the size and the identity of each file,
         /// without network access and without computing a digest.
         func status(of checkpoint: CaramelCheckpoint) -> Status {
+            verifiedIdentities(of: checkpoint) == nil ? .missing : .installed
+        }
+
+        /// The identities of a checkpoint's files as they were verified, by their paths,
+        /// or `nil` when a file is absent, has the wrong size, or is not the file that was verified.
+        ///
+        /// The runtime loads the files with these identities, and refuses a file that has another.
+        func verifiedIdentities(of checkpoint: CaramelCheckpoint) -> [String: FileIdentity]? {
             guard let data = try? Data(contentsOf: markerURL(for: checkpoint)),
                 let marker = try? JSONDecoder().decode(VerificationMarker.self, from: data),
                 marker.checkpoint == checkpoint,
                 marker.directory == directory(for: checkpoint).standardizedFileURL.path
-            else { return .missing }
+            else { return nil }
+            var identities: [String: FileIdentity] = [:]
             for file in checkpoint.files {
                 guard let identity = Self.fileIdentity(fileURL(for: file, of: checkpoint)),
                     identity.size == file.size, identity == marker.identities[file.path]
-                else { return .missing }
+                else { return nil }
+                identities[file.path] = identity
             }
-            return .installed
+            return identities
         }
 
         /// Whether an installation of the checkpoint is running in this store.
@@ -313,15 +333,30 @@
         /// so the work runs on a dispatch queue and not on the caller's actor or Swift's cooperative pool.
         /// It runs in the caller's task and checks for cancellation before each block.
         ///
+        /// - Parameters:
+        ///   - checkpoint: The checkpoint whose files are in the cache.
+        ///   - beforeRecording: Runs after the digests and before the record. Tests replace it.
         /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/assetVerificationFailed``,
         ///   a file system error, or `CancellationError`.
-        func verifyAndRecord(_ checkpoint: CaramelCheckpoint) async throws {
+        func verifyAndRecord(
+            _ checkpoint: CaramelCheckpoint,
+            beforeRecording: @Sendable () throws -> Void = {}
+        ) async throws {
             try await files.run { [self] in
                 // Verify the pinned locations, not the returned ones,
                 // so that a response for another commit cannot satisfy the checkpoint.
                 var identities: [String: FileIdentity] = [:]
                 for file in checkpoint.files {
                     identities[file.path] = try verify(file, of: checkpoint)
+                }
+                try beforeRecording()
+                // The digest of the last file ends seconds after the digest of the first.
+                // A file that was replaced in that time is not the file that was hashed.
+                for file in checkpoint.files
+                where Self.fileIdentity(fileURL(for: file, of: checkpoint)) != identities[file.path] {
+                    throw SpeechSynthesisError.assetVerificationFailed(
+                        "The model file \(file.path) changed while the files were verified."
+                    )
                 }
                 try FileManager.default.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
                 let record = VerificationMarker(
@@ -334,7 +369,7 @@
         }
 
         /// Checks the size and the SHA-256 digest of one file in the cache,
-        /// and removes the file when either is wrong.
+        /// and removes the file's entry when either is wrong.
         ///
         /// The identity comes from the open file that is hashed, before and after the digest,
         /// and the location must still name that file afterward.
@@ -343,10 +378,6 @@
         /// - Returns: The identity of the file that was hashed.
         private func verify(_ file: CaramelCheckpoint.File, of checkpoint: CaramelCheckpoint) throws -> FileIdentity {
             let location = fileURL(for: file, of: checkpoint)
-            func reject(_ reason: String) -> SpeechSynthesisError {
-                discard(location, of: checkpoint)
-                return .assetVerificationFailed("The model file \(file.path) failed verification: \(reason)")
-            }
             guard Self.fileIdentity(location) != nil, let reader = try? FileHandle(forReadingFrom: location),
                 let identity = Self.fileIdentity(descriptor: reader.fileDescriptor)
             else {
@@ -355,6 +386,10 @@
                 )
             }
             defer { try? reader.close() }
+            func reject(_ reason: String) -> SpeechSynthesisError {
+                discard(file, with: identity, of: checkpoint)
+                return .assetVerificationFailed("The model file \(file.path) failed verification: \(reason)")
+            }
             guard identity.size == file.size else {
                 throw reject("expected \(file.size) bytes, received \(identity.size) bytes.")
             }
@@ -372,14 +407,31 @@
             return identity
         }
 
-        /// Removes a file's entry in the snapshot and the blob that it links to.
-        private func discard(_ file: URL, of checkpoint: CaramelCheckpoint) {
-            let target = file.resolvingSymlinksInPath()
+        /// Removes the entry of a file that failed verification from the snapshot.
+        ///
+        /// The cache is shared: other snapshots and other tools link to its blobs.
+        /// A broken entry can link to the blob of another file, which is good where it belongs.
+        /// So the blob is removed only when it is this file's own blob, by its name in the cache,
+        /// and it is the file that failed. A later installation then downloads it again.
+        /// A blob with another name stays, and the installation makes a new entry for the file.
+        ///
+        /// - Parameters:
+        ///   - file: The file of the checkpoint.
+        ///   - identity: The identity of the file that failed verification.
+        private func discard(
+            _ file: CaramelCheckpoint.File,
+            with identity: FileIdentity,
+            of checkpoint: CaramelCheckpoint
+        ) {
+            let entry = fileURL(for: file, of: checkpoint)
+            let target = entry.resolvingSymlinksInPath()
             let blobs = cache.blobsDirectory(repo: Self.repo(checkpoint), kind: .model).resolvingSymlinksInPath()
-            if target.deletingLastPathComponent().path == blobs.path {
+            if target.deletingLastPathComponent().path == blobs.path, target.lastPathComponent == file.blobName,
+                Self.fileIdentity(target) == identity
+            {
                 try? FileManager.default.removeItem(at: target)
             }
-            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: entry)
         }
 
         /// Keeps the files in the package's own cache out of device backups.
