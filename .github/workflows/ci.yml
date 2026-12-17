@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions: {}
+
+jobs:
+  test-macos:
+    permissions:
+      contents: read
+    name: Swift ${{ matrix.swift }} on macOS ${{ matrix.macos }} with Xcode ${{ matrix.xcode }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      DEVELOPER_DIR: "/Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - macos: "26"
+            runner: macos-26
+            swift: "6.3.1"
+            xcode: "26.4.1"
+          - macos: "26"
+            runner: macos-26
+            swift: "6.3.3"
+            xcode: "26.6"
+          - macos: "27"
+            runner: xcode-27
+            swift: "6.4"
+            xcode: "27.0"
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            .build
+          key: ${{ runner.os }}-swift-${{ matrix.swift }}-xcode-${{ matrix.xcode }}-spm-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-swift-${{ matrix.swift }}-xcode-${{ matrix.xcode }}-spm-
+
+      - name: Lint
+        run: swift format lint --strict --recursive .
+
+      - name: Build
+        run: swift build --build-tests
+
+      # The tests use the voices that the runner has, and a model that returns a tone.
+      # They download nothing, use no secrets, and play no sound.
+      # The tests of the system's synthesizer do not run on a runner with no voice.
+      # Parallel tests can exceed their time limits on a busy runner.
+      - name: Test
+        run: swift test --skip-build --no-parallel
+
+  build-ios:
+    permissions:
+      contents: read
+    name: Build for iOS with Xcode 27.0
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: "/Applications/Xcode_27.0.app/Contents/Developer"
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build for iOS
+        run: xcodebuild build -scheme AnySpeechSynthesizer -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
