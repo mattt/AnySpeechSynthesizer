@@ -1,0 +1,174 @@
+#if MLX
+    import Foundation
+    import MLX
+    import Testing
+
+    @testable import AnySpeechSynthesizer
+
+    /// Measures the speed and the memory of Caramel-2 on this Mac, and prints the values.
+    ///
+    /// The suite runs with `ENABLE_CARAMEL_TESTS=1` and `CARAMEL_MEASURE=1`, when the model's files are installed.
+    /// Run it in a release build, because a debug build compiles MLX without optimization:
+    ///
+    /// ```sh
+    /// ENABLE_CARAMEL_TESTS=1 CARAMEL_MEASURE=1 mise run _swift:mlx -- test -c release -Xswiftc -enable-testing \
+    ///     --only-use-versions-from-resolved-file --traits MLX --filter CaramelMeasurementTests
+    /// ```
+    ///
+    /// The suite expects only that the model gives audio. The numbers are for a person to read.
+    @Suite(
+        .serialized,
+        .enabled(
+            if: shouldRunCaramelTests && CaramelFixture.isInstalled
+                && ProcessInfo.processInfo.environment["CARAMEL_MEASURE"] == "1"
+        )
+    )
+    struct CaramelMeasurementTests {
+        static let texts = [
+            "Wait, hold on, you actually got the apartment?",
+            "The quick brown fox jumps over the lazy dog, and the five boxing wizards jump quickly.",
+            "I did. I still can't believe it. We move in on the first of next month.",
+        ]
+
+        private func seconds(_ duration: Duration) -> Double {
+            Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        }
+
+        private func megabytes(_ bytes: Int) -> String {
+            String(format: "%.0f MB", Double(bytes) / 1_048_576)
+        }
+
+        /// The time to load the files, and the memory that MLX holds after it.
+        @Test func loading() async throws {
+            let clock = ContinuousClock()
+            let directory = CaramelFixture.installedDirectory
+            var start = clock.now
+            _ = try CaramelTokenizer(contentsOf: directory.appending(path: CaramelCheckpoint.Path.tokenizer))
+            print("measure: tokenizer load \(String(format: "%.2f", seconds(clock.now - start))) s")
+            start = clock.now
+            let runtime = try await CaramelRuntime.shared(contentsOf: directory)
+            print("measure: model load \(String(format: "%.2f", seconds(clock.now - start))) s")
+            print(
+                "measure: after load, MLX active \(megabytes(Memory.activeMemory)), "
+                    + "peak \(megabytes(Memory.peakMemory)), cache \(megabytes(Memory.cacheMemory))"
+            )
+            _ = runtime
+        }
+
+        /// The time of each stage of a run: the prefill, the patches, and the vocoder.
+        @Test(arguments: [7, 16])
+        @CaramelDevice func stages(steps: Int) async throws {
+            let clock = ContinuousClock()
+            let runtime = try await CaramelRuntime.shared(contentsOf: CaramelFixture.installedDirectory)
+            for round in 0 ..< 2 {
+                var start = clock.now
+                let tokens = try runtime.tokens(for: Self.texts[1], tone: "", readsPauseTags: false)
+                var generation = try runtime.makeGeneration(
+                    tokens: tokens,
+                    voice: "caramel-2-female",
+                    seed: 697,
+                    stepCount: steps
+                )
+                let prefill = seconds(clock.now - start)
+                var patchTimes: [Double] = []
+                var vocoderTimes: [Double] = []
+                var state: CaramelVocoder.StreamState? = CaramelVocoder.StreamState()
+                var pair: [MLXArray] = []
+                while true {
+                    start = clock.now
+                    let patch = runtime.nextPatch(of: &generation)
+                    if let patch {
+                        patchTimes.append(seconds(clock.now - start))
+                        pair.append(patch)
+                    }
+                    if pair.count == 2 || (patch == nil && !pair.isEmpty) {
+                        start = clock.now
+                        _ = runtime.vocoder.decode(concatenated(pair, axis: 1), state: &state)
+                        vocoderTimes.append(seconds(clock.now - start))
+                        pair = []
+                    }
+                    if patch == nil { break }
+                }
+                func summary(_ times: [Double]) -> String {
+                    let sorted = times.sorted()
+                    return String(
+                        format: "median %.3f s, first %.3f s, worst %.3f s, sum %.2f s",
+                        sorted[sorted.count / 2],
+                        times[0],
+                        sorted[sorted.count - 1],
+                        times.reduce(0, +)
+                    )
+                }
+                print(
+                    "measure: \(steps) steps, round \(round): prefill \(String(format: "%.3f", prefill)) s; "
+                        + "\(patchTimes.count) patches (160 ms of audio each): \(summary(patchTimes)); "
+                        + "\(vocoderTimes.count) vocoder calls (320 ms each): \(summary(vocoderTimes))"
+                )
+            }
+        }
+
+        /// Writes the speech of each line of a text file, for a recognizer to transcribe.
+        ///
+        /// `CARAMEL_AUDIO_TEXTS` names the file, and `CARAMEL_AUDIO_DIR` the directory for the WAV files.
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["CARAMEL_AUDIO_DIR"] != nil))
+        func writesAudio() async throws {
+            let environment = ProcessInfo.processInfo.environment
+            let directory = URL(fileURLWithPath: try #require(environment["CARAMEL_AUDIO_DIR"]))
+            let texts = try String(contentsOfFile: try #require(environment["CARAMEL_AUDIO_TEXTS"]), encoding: .utf8)
+                .split(separator: "\n").map(String.init)
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            for voice in ["caramel-2-female", "caramel-2-male"] {
+                for steps in [7, 16] {
+                    var options = SynthesisOptions()
+                    options[custom: CaramelSpeechSynthesisModel.self] = .init(steps: steps)
+                    for (index, text) in texts.enumerated() {
+                        let name = String(format: "%@-%d-%02d.wav", voice, steps, index)
+                        try await synthesizer.synthesize(
+                            SpeechText(text),
+                            voice: SpeechSynthesizer.Voice(id: voice),
+                            to: directory.appending(path: name),
+                            options: options
+                        )
+                    }
+                }
+            }
+        }
+
+        /// The time to the first piece of audio and the speed of a stream, for each number of steps.
+        @Test(arguments: [7, 16])
+        func streaming(steps: Int) async throws {
+            let clock = ContinuousClock()
+            var options = SynthesisOptions()
+            options[custom: CaramelSpeechSynthesisModel.self] = .init(steps: steps)
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            // The first stream of a process also loads the files and compiles the steps.
+            for (index, text) in ([Self.texts[0]] + Self.texts).enumerated() {
+                let start = clock.now
+                var first: Duration?
+                var frameCount = 0
+                var slowestGap = Duration.zero
+                var last = start
+                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text), options: options) {
+                    let now = clock.now
+                    if first == nil { first = now - start } else { slowestGap = max(slowestGap, now - last) }
+                    last = now
+                    frameCount += audio.samples.frameCount
+                }
+                let total = seconds(clock.now - start)
+                let audioSeconds = Double(frameCount) / 48_000
+                #expect(frameCount > 0)
+                print(
+                    "measure: \(steps) steps, \(index == 0 ? "first stream" : "stream \(index)"): "
+                        + "first audio \(String(format: "%.3f", seconds(first ?? .zero))) s, "
+                        + "\(String(format: "%.2f", audioSeconds)) s of audio in \(String(format: "%.2f", total)) s, "
+                        + "real-time factor \(String(format: "%.2f", total / audioSeconds)), "
+                        + "longest wait between pieces \(String(format: "%.3f", seconds(slowestGap))) s"
+                )
+            }
+            print(
+                "measure: \(steps) steps, MLX active \(megabytes(Memory.activeMemory)), "
+                    + "peak \(megabytes(Memory.peakMemory)), cache \(megabytes(Memory.cacheMemory))"
+            )
+        }
+    }
+#endif
