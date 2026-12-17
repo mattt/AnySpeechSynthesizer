@@ -806,7 +806,8 @@
             }
         }
 
-        /// Makes the next run whole: its takes, the choice among them, and the mastering of the chosen take.
+        /// Makes the next run whole: its takes, the choice among them, and the mastering of the chosen take,
+        /// unless the plan has no mastering.
         ///
         /// This is `generate` of the original for one text. The takes are a batch of the model,
         /// the vocoder decodes each take in one call, and the scores and the mastering compute on the CPU.
@@ -875,6 +876,9 @@
             latents = []
             runtime.releaseBuffers()
             let best = CaramelTakeSelector.best(of: takes, reference: voice.vector, sampleRate: runtime.sampleRate)
+            guard plan.mastersLoudness else {
+                return AudioSamples(takes[best].samples, sampleRate: runtime.sampleRate)
+            }
             let mastered = CaramelMastering.master(takes[best].samples, sampleRate: runtime.sampleRate)
             return AudioSamples(mastered.samples, sampleRate: runtime.sampleRate)
         }

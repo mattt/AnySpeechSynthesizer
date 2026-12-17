@@ -163,7 +163,8 @@ struct StandardInputTests {
             let output = scratch.appending(path: "speech.wav")
             let (process, _, errors, exit) = try start(
                 arguments: [
-                    "Hello.", "--tone", "happy", "--seed", "3", "--steps", "9", "--takes", "2", "--output", output.path,
+                    "Hello.", "--tone", "happy", "--seed", "3", "--steps", "9", "--takes", "2", "--no-mastering",
+                    "--output", output.path,
                 ]
             )
             await waitForExit(of: process, exit)

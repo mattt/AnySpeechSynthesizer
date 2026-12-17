@@ -76,10 +76,19 @@
             }
 
             /// A plan for a file or one value: each run is whole.
-            private func wholePlan(_ text: String = text, takes: Int? = nil, seed: UInt64? = nil) throws -> CaramelPlan
-            {
+            private func wholePlan(
+                _ text: String = text,
+                takes: Int? = nil,
+                seed: UInt64? = nil,
+                masters: Bool? = nil
+            ) throws -> CaramelPlan {
                 var options = SynthesisOptions()
-                options[custom: CaramelSpeechSynthesisModel.self] = .init(seed: seed, steps: 2, takes: takes)
+                options[custom: CaramelSpeechSynthesisModel.self] = .init(
+                    seed: seed,
+                    steps: 2,
+                    takes: takes,
+                    mastersLoudness: masters
+                )
                 return try CaramelPlan(
                     request: SpeechSynthesisRequest(text: SpeechText(text), options: options, delivery: .whole),
                     capabilities: CaramelSpeechSynthesisModel().capabilities
@@ -175,6 +184,31 @@
                 // The stream of the same text has the same number of samples, at the vocoder's own level.
                 let stream = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: try plan("The cat sat.")))
                 #expect(stream.map(\.frameCount).reduce(0, +) == direct.count)
+            }
+
+            /// Without mastering, a file has the samples of the chosen take as the vocoder gives them.
+            @Test func wholeDeliveryWithoutMasteringReturnsTheTakeAtItsOwnLevel() async throws {
+                let runtime = try await CaramelTiny.runtime()
+                let whole = try wholePlan("The cat sat.", takes: 1, masters: false)
+                let pieces = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: whole))
+                #expect(pieces.count == 1)
+                let direct = try await runtime.directSamples(of: whole)
+                #expect(pieces[0].channels[0] == direct)
+                #expect(direct != CaramelMastering.master(direct, sampleRate: 48_000).samples)
+
+                // With four takes, the audio is one of the takes: the mastered audio of the same plan
+                // is the mastering of it.
+                let unmastered = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: try wholePlan("The cat sat.", masters: false))
+                )
+                let mastered = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: try wholePlan("The cat sat."))
+                )
+                #expect(unmastered.count == 1 && mastered.count == 1)
+                #expect(
+                    mastered[0].channels[0]
+                        == CaramelMastering.master(unmastered[0].channels[0], sampleRate: 48_000).samples
+                )
             }
 
             /// A cancelled task ends a whole run between two patches, and the next run can start.

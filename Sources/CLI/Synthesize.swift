@@ -10,7 +10,7 @@ struct Synthesize: CancellableCommand {
             The extension of the output file selects its type: wav is 16-bit, caf is exact Float32, and m4a is AAC. \
             The file has the model's own sample rate unless --sample-rate names another. \
             A model ignores an option that it does not have: the caramel model has one speed and one pitch, \
-            and only the caramel model reads --tone, --seed, --steps, and --takes.
+            and only the caramel model reads --tone, --seed, --steps, --takes, and --no-mastering.
             """
     )
 

@@ -199,6 +199,119 @@ struct TextPiecesTests {
         #expect(model.log.released == 3)
     }
 
+    /// A model as ``model(sampleRate:markers:)`` that speaks up to a number of waiting sentences in one run.
+    struct JoiningModel: SpeechSynthesisModel, SentenceJoiningModel {
+        var base: FakeModel
+        var maximumSentencesPerRun: Int
+
+        var availability: Availability<FakeModel.UnavailableReason> { base.availability }
+        var capabilities: SpeechSynthesisCapabilities { base.capabilities }
+        var attribution: String? { base.attribution }
+        func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+            try await base.assetInstallationRequest()
+        }
+        func voices() async throws -> [SpeechSynthesizer.Voice] { try await base.voices() }
+        func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            try await base.makeExecutor(for: request)
+        }
+    }
+
+    @Test func sentencesThatWaitTogetherAreOneRunUpToTheLimitOfTheModel() async throws {
+        let base = model()
+        let joining = JoiningModel(base: base, maximumSentencesPerRun: 3)
+        // The first element has four complete sentences and the start of a fifth.
+        let pieces = ["One. Two. Three. Four. Fi", "ve. Six."]
+        _ = try await TestAudio.collect(SpeechSynthesizer(model: joining).streamSynthesis(of: text(pieces)))
+        // "Five." is complete only when "Six" starts, so it is alone in its run: the run does not wait for "Six.".
+        #expect(base.log.requests.map(\.text.string) == ["One. Two. Three. ", "Four. ", "Five. ", "Six."])
+        #expect(base.log.requests.allSatisfy { $0.delivery == .incremental })
+
+        // A model that does not join gets one sentence in each run, as before.
+        let plain = model()
+        _ = try await TestAudio.collect(SpeechSynthesizer(model: plain).streamSynthesis(of: text(pieces)))
+        #expect(
+            plain.log.requests.map(\.text.string) == ["One. ", "Two. ", "Three. ", "Four. ", "Five. ", "Six."]
+        )
+    }
+
+    @Test func aRunDoesNotWaitForASentenceThatHasNotArrived() async throws {
+        let base = model(markers: false)
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3))
+            .streamSynthesis(of: text)
+        let (audio, audioContinuation) = AsyncStream.makeStream(of: SynthesizedAudio.self)
+        let reader = Task {
+            for try await piece in stream { audioContinuation.yield(piece) }
+            audioContinuation.finish()
+        }
+        continuation.yield("One. Two. Th")
+
+        // The two complete sentences are one run, and all of its audio arrives while the text is open:
+        // 10 code units are 1000 frames.
+        let first = Task<Int, any Error> {
+            var count = 0
+            for await piece in audio {
+                count += piece.samples.frameCount
+                if count >= 1_000 { break }
+            }
+            return count
+        }
+        #expect(try await TestAudio.result(of: first).get() == 1_000)
+        #expect(base.log.requests.map(\.text.string) == ["One. Two. "])
+
+        continuation.yield("ree.")
+        continuation.finish()
+        _ = try await TestAudio.result(of: reader).get()
+        #expect(base.log.requests.map(\.text.string) == ["One. Two. ", "Three."])
+    }
+
+    @Test func joinedSentencesHaveNoMoreCharactersThanOneSegment() async throws {
+        let base = model(markers: false)
+        let long = "Word " + String(repeating: "word ", count: 38) + "end. "
+        #expect(long.count == 200)
+        let pieces = ["Short. " + long + long + "Last one. Then. Done."]
+        _ = try await TestAudio.collect(
+            SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3))
+                .streamSynthesis(of: text(pieces))
+        )
+        let texts = base.log.requests.map(\.text.string)
+        #expect(texts == ["Short. " + long, long + "Last one. Then. ", "Done."])
+        #expect(texts.allSatisfy { $0.count <= SentenceSplitter.maximumLength })
+    }
+
+    @Test(arguments: [nil, 48_000.0])
+    func joinedSentencesKeepTheTimelineAndThePlacesOfTheMarkers(sampleRate: Double?) async throws {
+        let base = model()
+        // The emoji sentence is not spoken, so "Three." does not follow "Two. " in the text and starts a run.
+        let whole = "One. Two. \u{1F600}! Three. Four. Five. Six. Seven."
+        let stream = SpeechSynthesizer(model: JoiningModel(base: base, maximumSentencesPerRun: 3)).streamSynthesis(
+            of: text([whole]),
+            options: SynthesisOptions(sampleRate: sampleRate)
+        )
+        let pieces = try await TestAudio.collect(stream)
+        // The last sentence is complete only when the text ends, so the run of "Six. " does not wait for it.
+        let runs = ["One. Two. ", "Three. Four. Five. ", "Six. ", "Seven."]
+        #expect(base.log.requests.map(\.text.string) == runs)
+
+        let rate = sampleRate ?? 10_000
+        var position: AVAudioFramePosition = 0
+        for piece in pieces {
+            #expect(piece.framePosition == position)
+            position += AVAudioFramePosition(piece.samples.frameCount)
+        }
+        // 40 code units are spoken, at 100 frames of the model for each.
+        #expect(position == AVAudioFramePosition(0.4 * rate))
+
+        // The marker of each run has the range of the run in the whole text and the frame where the run starts.
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.map { $0.range(in: whole).map { String(whole[$0]) } } == runs)
+        #expect(markers.map(\.textRange) == [0 ..< 10, 14 ..< 33, 33 ..< 38, 38 ..< 44])
+        #expect(
+            markers.map(\.framePosition)
+                == [0, 0.1, 0.29, 0.34].map { AVAudioFramePosition(($0 * rate).rounded()) }
+        )
+    }
+
     @Test(arguments: [nil, 48_000.0, 8_000.0])
     func theSpeechIsOneTimeline(sampleRate: Double?) async throws {
         let model = model()

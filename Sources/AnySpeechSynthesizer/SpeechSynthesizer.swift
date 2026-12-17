@@ -274,6 +274,8 @@ public struct SpeechSynthesizer: Sendable {
     /// or when the line or the text ends, because the last sentence so far can still grow.
     /// A sentence of more than 300 characters is cut at a space.
     /// The sentences do not depend on where the elements end.
+    /// The Caramel-2 model speaks up to three sentences in one run when they are complete together,
+    /// as in one element with a paragraph. It does not wait for a sentence that has not arrived.
     /// A sentence with no letter and no digit, such as one emoji or a punctuation mark alone,
     /// is not spoken, because a model can have no audio for it. The speech continues with the next sentence.
     /// A sentence is what Foundation finds for the current locale,

@@ -64,6 +64,17 @@ struct ModelOptions: ParsableArguments {
         )
         var takes: Int?
 
+        @Flag(
+            name: .customLong("no-mastering"),
+            help: ArgumentHelp(
+                """
+                Write the chosen take of the caramel model at its own level, without the loudness mastering \
+                of a file. Playback is not mastered.
+                """
+            )
+        )
+        var noMastering = false
+
         static var toneNames: [String] { CaramelSpeechSynthesisModel.Tone.allCases.map(\.name) }
 
         func validate() throws {
@@ -76,12 +87,13 @@ struct ModelOptions: ParsableArguments {
 
         /// Sets the options of the caramel model. A model reads only its own custom options.
         func apply(to options: inout SynthesisOptions) {
-            guard tone != nil || seed != nil || steps != nil || takes != nil else { return }
+            guard tone != nil || seed != nil || steps != nil || takes != nil || noMastering else { return }
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
                 tone: tone.flatMap { CaramelSpeechSynthesisModel.Tone(named: $0) },
                 seed: seed,
                 steps: steps,
-                takes: takes
+                takes: takes,
+                mastersLoudness: noMastering ? false : nil
             )
         }
     }

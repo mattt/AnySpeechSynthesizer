@@ -116,6 +116,34 @@
         }
 
         /// A file or one value has four takes of each run by default, and a stream has one.
+        @Test func planMastersOnlyAWholeDeliveryUnlessTheOptionIsOff() throws {
+            func plan(_ delivery: SpeechSynthesisRequest.Delivery, masters: Bool? = nil) throws -> CaramelPlan {
+                try CaramelPlan(
+                    request: SpeechSynthesisRequest(
+                        text: SpeechText("Hello."),
+                        options: options(.init(mastersLoudness: masters)),
+                        delivery: delivery
+                    ),
+                    capabilities: model.capabilities
+                )
+            }
+            #expect(try plan(.whole).mastersLoudness)
+            #expect(try plan(.whole, masters: true).mastersLoudness)
+            #expect(try !plan(.whole, masters: false).mastersLoudness)
+            // The option does not change the takes of a file.
+            #expect(try plan(.whole, masters: false).takes == 4)
+            // A stream is never mastered, whatever the value.
+            #expect(try !plan(.incremental).mastersLoudness)
+            #expect(try !plan(.incremental, masters: true).mastersLoudness)
+        }
+
+        /// The synthesizer joins the sentences that wait in a text in pieces, up to the limit of a whole text.
+        @Test func modelJoinsUpToThreeWaitingSentences() throws {
+            let joining = try #require(model as? any SentenceJoiningModel)
+            #expect(joining.maximumSentencesPerRun == CaramelPlan.maximumSentencesPerRun)
+            #expect(joining.maximumSentencesPerRun == 3)
+        }
+
         @Test func planHasTakesOnlyForAWholeDelivery() async throws {
             func plan(_ delivery: SpeechSynthesisRequest.Delivery, takes: Int? = nil) throws -> CaramelPlan {
                 try CaramelPlan(

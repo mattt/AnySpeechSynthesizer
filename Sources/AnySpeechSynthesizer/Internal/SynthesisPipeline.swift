@@ -3,7 +3,8 @@ import AVFoundation
 /// The speech of one text: the checks, the executors, and the conversion of their audio.
 ///
 /// A text that the caller gives whole has one executor.
-/// A text that arrives in pieces has one executor for each segment of a ``SentenceSplitter``, one after the other.
+/// A text that arrives in pieces has one executor for each segment of a ``SentenceSplitter``, one after the other,
+/// or for a ``SentenceJoiningModel`` one executor for the segments that wait together.
 /// All the executors share one timeline, so the positions of the frames and of the word markers
 /// continue from one segment to the next.
 ///
@@ -12,6 +13,15 @@ import AVFoundation
 /// It gives every piece of a run one sample rate:
 /// the rate of ``SynthesisOptions/sampleRate``, or the rate of the executor's first piece.
 /// A piece at another rate is resampled, so a run whose engine changes its rate keeps one format.
+/// A model that speaks several sentences in one run, when they wait together in a text that arrives in pieces.
+///
+/// The pipeline gives such a model the complete sentences that it has, joined, up to the model's limit.
+/// It does not wait for a sentence that has not arrived.
+protocol SentenceJoiningModel {
+    /// The most sentences of one run.
+    var maximumSentencesPerRun: Int { get }
+}
+
 struct SynthesisPipeline {
     /// Returns the next piece of a text, or `nil` after the last piece.
     typealias TextReader = (isolated (any Actor)?) async throws -> String?
@@ -93,7 +103,7 @@ struct SynthesisPipeline {
         isolation actor: isolated (any Actor)?
     ) async throws -> (text: SpeechText, offset: Int)? {
         while true {
-            if !segments.isEmpty { return segments.removeFirst() }
+            if !segments.isEmpty { return takeSegment() }
             guard let reader else { return nil }
             var new: [SentenceSplitter.Segment] = []
             if let text = try await reader(actor) {
@@ -106,6 +116,30 @@ struct SynthesisPipeline {
             try Task.checkCancellation()
             segments += new.map { (SpeechText($0.text), $0.offset) }
         }
+    }
+
+    /// Removes and returns the text of the next run from the segments that wait.
+    ///
+    /// The text is one segment, or for a ``SentenceJoiningModel`` the first segments, joined, while they are
+    /// no more than the model's limit, have no more characters together than the splitter's limit for one,
+    /// and follow each other in the text.
+    /// A segment after a sentence that is not spoken starts a run,
+    /// so the text of a run is one range of the whole text, and a word marker's range in it has one place.
+    /// Only the segments that the splitter has returned can join: the run does not wait for more text.
+    private mutating func takeSegment() -> (text: SpeechText, offset: Int) {
+        let first = segments.removeFirst()
+        let limit = (model as? any SentenceJoiningModel)?.maximumSentencesPerRun ?? 1
+        var text = first.text.string
+        var count = 1
+        while count < limit, let next = segments.first,
+            first.offset + text.utf16.count == next.offset,
+            text.count + next.text.string.count <= SentenceSplitter.maximumLength
+        {
+            text += next.text.string
+            count += 1
+            segments.removeFirst()
+        }
+        return count == 1 ? first : (SpeechText(text), first.offset)
     }
 
     /// Returns the next piece of speech, or `nil` after the last.

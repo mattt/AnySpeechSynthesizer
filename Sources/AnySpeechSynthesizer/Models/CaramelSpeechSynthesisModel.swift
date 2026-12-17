@@ -50,7 +50,9 @@
     /// as Cloudy's model card asks, and of no more than 300 characters.
     /// A longer sentence has the same cuts as in a text that arrives in pieces.
     /// Each run is new, with the same seed. Intonation does not carry from one run to the next.
-    /// A text that arrives in pieces is spoken one sentence in each run, so that no sentence waits for the next.
+    /// A text that arrives in pieces never waits for text that has not arrived:
+    /// the complete sentences that the synthesizer already has share a run with the same limits,
+    /// and a sentence that is complete alone has its own run.
     ///
     /// With the markup ``SpeechText/Markup/caramel``,
     /// the tags `<p:200>`, `<p:500>`, and `<p:900>` ask for a short, a medium, or a long pause.
@@ -85,7 +87,8 @@
     /// as `generate` does in Cloudy's code.
     /// The score prefers a clear voice that is near the stored voice and has a usual length.
     /// The model returns the audio of such a run as one piece, when the run is complete.
-    /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time and memory.
+    /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time and memory,
+    /// and ``CustomSynthesisOptions/mastersLoudness`` to `false` for the chosen take without the mastering.
     /// A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
     /// so its audio is quieter than the audio of a file.
     ///
@@ -226,6 +229,15 @@
             /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
             public var takes: Int?
 
+            /// Whether the model masters the loudness of a file or one value.
+            ///
+            /// The mastering filters the chosen take of each run, brings it to about -16 LUFS,
+            /// and limits its peaks to -1.35 dB, as Cloudy's `generate` does.
+            /// With `false`, the audio is the chosen take at the vocoder's own level, as a stream has it.
+            /// The default of `nil` is `true`.
+            /// A stream or playback is not mastered, and it ignores this value.
+            public var mastersLoudness: Bool?
+
             /// Creates custom options.
             ///
             /// - Parameters:
@@ -233,11 +245,19 @@
             ///   - seed: The seed of the noise.
             ///   - steps: The number of sampling steps for each patch of audio.
             ///   - takes: The number of takes of each run for a file or one value.
-            public init(tone: Tone? = nil, seed: UInt64? = nil, steps: Int? = nil, takes: Int? = nil) {
+            ///   - mastersLoudness: Whether the model masters the loudness of a file or one value.
+            public init(
+                tone: Tone? = nil,
+                seed: UInt64? = nil,
+                steps: Int? = nil,
+                takes: Int? = nil,
+                mastersLoudness: Bool? = nil
+            ) {
                 self.tone = tone
                 self.seed = seed
                 self.steps = steps
                 self.takes = takes
+                self.mastersLoudness = mastersLoudness
             }
         }
 
@@ -432,6 +452,8 @@
         /// Whether each run is whole before any of it is returned, with its loudness mastered,
         /// as in `generate` of Cloudy's code. Without it, a run is one take in pieces, as in `stream`.
         var isWhole: Bool
+        /// Whether the loudness of each whole run is mastered. A run in pieces is never mastered.
+        var mastersLoudness: Bool
 
         /// The seed of Cloudy's code.
         static let defaultSeed: UInt64 = 697
@@ -493,6 +515,7 @@
             }
             isWhole = request.delivery == .whole
             takes = isWhole ? custom?.takes ?? Self.wholeTakes : 1
+            mastersLoudness = isWhole && custom?.mastersLoudness ?? true
 
             readsPauseTags = request.text.markup == .caramel
             segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
@@ -551,6 +574,11 @@
             }
             return runs
         }
+    }
+
+    extension CaramelSpeechSynthesisModel: SentenceJoiningModel {
+        /// A run of sentences that wait in a text in pieces has the limit of a run of a whole text.
+        var maximumSentencesPerRun: Int { CaramelPlan.maximumSentencesPerRun }
     }
 
     extension CaramelSpeechSynthesisModel {

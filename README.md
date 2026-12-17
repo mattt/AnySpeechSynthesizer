@@ -327,14 +327,17 @@ $ swift run --traits MLX speak prepare --model caramel
 $ swift run --traits MLX speak "Hello, world." --model caramel
 $ swift run --traits MLX speak "I can't believe it." --model caramel --tone happy --seed 7 --steps 10
 $ swift run --traits MLX speak "Hello, world." --model caramel --takes 2 --output hello.wav
+$ swift run --traits MLX speak "Hello, world." --model caramel --no-mastering --output hello.wav
 $ swift run --traits MLX speak voices --model caramel
 $ swift run --traits MLX speak status --model caramel
 ```
 
 `--tone` takes one of `normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`;
 another name is an error.
-`--takes` sets the number of takes of each run for a file, from 1 through 4.
-Only the caramel model reads `--tone`, `--seed`, `--steps`, and `--takes`; the system model ignores them.
+`--takes` sets the number of takes of each run for a file, from 1 through 4,
+and `--no-mastering` writes the chosen take without the loudness mastering.
+Only the caramel model reads `--tone`, `--seed`, `--steps`, `--takes`, and `--no-mastering`;
+the system model ignores them.
 Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
@@ -468,7 +471,11 @@ It makes more mistakes in long text,
 so the model speaks a text in runs of up to three sentences and no more than 300 characters,
 as Cloudy's model card asks.
 Intonation doesn't carry from one run to the next.
-A text that arrives in pieces is spoken one sentence in each run, so that no sentence waits for the next.
+A text that arrives in pieces never waits for text that has not arrived.
+When the synthesizer already has several complete sentences, as from an element with a paragraph,
+they share a run with the same limits; a sentence that is complete alone has its own run.
+The synthesizer reads the next element only when it has no complete sentence,
+so text that arrives one word at a time is spoken one sentence in each run.
 
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.
@@ -524,6 +531,13 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 ```
 
 `takes` is from 1 through 4. Fewer takes use less time and memory; one take is still mastered.
+Set `mastersLoudness` to `false` for the chosen take at the vocoder's own level,
+for example when your app has its own loudness processing:
+
+```swift
+options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
+```
+
 A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
 so it is quieter than a file of the same text.
 
@@ -695,6 +709,7 @@ Provide any credits in `attribution`.
 - Text in pieces is spoken sentence by sentence.
   Each sentence is a separate run of the model, so intonation doesn't carry across sentences,
   and an abbreviation with a period can end a run early.
+  Caramel-2 joins up to three sentences in a run only when they have arrived together.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
