@@ -301,6 +301,23 @@ def synthetic_voice(count: int, pitch: float, seed: int, gain: float, noise: flo
     return (gain * (envelope * 0.3 * voice + noise * noise_values(count, seed))).astype(np.float32)
 
 
+def shaped_voice(item: dict):
+    """The synthetic voice of a signal's settings, with its click and its quiet part when it has them.
+
+    A click is a number of samples of one level, which is an isolated peak for the limiter.
+    A quiet part is the end of the signal at a small gain, which the relative gate of the loudness meter rejects.
+    `CaramelSignalFixture.Signal.voice` in the tests computes the same samples.
+    """
+    import numpy as np
+
+    samples = synthetic_voice(item["count"], item["pitch"], item["seed"], item["gain"])
+    if "quiet_from" in item:
+        samples[item["quiet_from"]:] *= np.float32(item["quiet_gain"])
+    if "click_at" in item:
+        samples[item["click_at"]:item["click_at"] + item["click_count"]] = np.float32(item["click_level"])
+    return samples
+
+
 def command_signal_fixtures(caramel, output: Path) -> None:
     """Write the values of the filters, the loudness meter, the mastering, and the scores for computed signals."""
     import numpy as np
@@ -353,10 +370,14 @@ def command_signal_fixtures(caramel, output: Path) -> None:
         {"name": "short", "count": rate // 5, "pitch": 160.0, "seed": 6, "gain": 1.0},
         {"name": "block", "count": round(rate * 0.4), "pitch": 160.0, "seed": 7, "gain": 0.5},
         {"name": "peaks", "count": rate * 3, "pitch": 90.0, "seed": 8, "gain": 6.0},
+        {"name": "click", "count": rate * 2, "pitch": 140.0, "seed": 9, "gain": 0.05,
+         "click_at": 60000, "click_count": 24, "click_level": 0.9},
+        {"name": "quiet part", "count": rate * 4, "pitch": 140.0, "seed": 10, "gain": 1.0,
+         "quiet_from": rate, "quiet_gain": 0.004},
     ]
     loudness, masters = [], []
     for item in signals:
-        samples = synthetic_voice(item["count"], item["pitch"], item["seed"], item["gain"])
+        samples = shaped_voice(item)
         padded = np.pad(samples.astype(np.float64), (0, max(0, round(rate * 0.4) - len(samples))))
         with np.errstate(divide="ignore", invalid="ignore"):
             level = float(pyloudnorm.Meter(rate).integrated_loudness(padded))

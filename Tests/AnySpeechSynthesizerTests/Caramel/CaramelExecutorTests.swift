@@ -172,7 +172,7 @@
                 #expect(again == pieces)
             }
 
-            /// One take for a file is the run of a stream, decoded in one call and mastered.
+            /// One take for a file is the run of a stream, mastered.
             @Test func wholeDeliveryWithOneTakeMastersTheRunOfAStream() async throws {
                 let runtime = try await CaramelTiny.runtime()
                 let whole = try wholePlan("The cat sat.", takes: 1)
@@ -180,7 +180,9 @@
                 let pieces = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: whole))
                 #expect(pieces.count == 1)
                 let direct = try await runtime.directSamples(of: whole)
-                #expect(pieces[0].channels[0] == CaramelMastering.master(direct, sampleRate: 48_000).samples)
+                // The executor decodes the take in pieces with a state, which rounds its sums in another order.
+                let mastered = CaramelMastering.master(direct, sampleRate: 48_000).samples
+                #expect(CaramelRuntime.relativeDifference(pieces[0].channels[0], mastered) <= 1e-4)
                 // The stream of the same text has the same number of samples, at the vocoder's own level.
                 let stream = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: try plan("The cat sat.")))
                 #expect(stream.map(\.frameCount).reduce(0, +) == direct.count)
@@ -193,7 +195,7 @@
                 let pieces = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: whole))
                 #expect(pieces.count == 1)
                 let direct = try await runtime.directSamples(of: whole)
-                #expect(pieces[0].channels[0] == direct)
+                #expect(CaramelRuntime.relativeDifference(pieces[0].channels[0], direct) <= 1e-4)
                 #expect(direct != CaramelMastering.master(direct, sampleRate: 48_000).samples)
 
                 // With four takes, the audio is one of the takes: the mastered audio of the same plan
@@ -209,6 +211,136 @@
                     mastered[0].channels[0]
                         == CaramelMastering.master(unmastered[0].channels[0], sampleRate: 48_000).samples
                 )
+            }
+
+            /// The steps of a whole run that a test has seen.
+            private final class StepLog: Sendable {
+                private let steps = Mutex<[CaramelSpeechExecutor.WholeRunStep]>([])
+                var values: [CaramelSpeechExecutor.WholeRunStep] { steps.withLock { $0 } }
+                func append(_ step: CaramelSpeechExecutor.WholeRunStep) { steps.withLock { $0.append(step) } }
+            }
+
+            /// Makes an executor that records its steps, and cancels its task after one of them.
+            @CaramelDevice private func executor(
+                runtime: CaramelRuntime,
+                plan: CaramelPlan,
+                log: StepLog,
+                cancelsAfter: @escaping @Sendable (CaramelSpeechExecutor.WholeRunStep) -> Bool = { _ in false }
+            ) -> CaramelSpeechExecutor {
+                let executor = CaramelSpeechExecutor(runtime: runtime, plan: plan)
+                executor.afterWholeRunStep = { step in
+                    log.append(step)
+                    if cancelsAfter(step) { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+                return executor
+            }
+
+            /// The executor returns the take that scores best, also when that take is not the first.
+            ///
+            /// The small model's takes are too short for a score with its usual vocoder,
+            /// so this runtime has a vocoder that makes 320 samples for each patch.
+            @Test func wholeDeliveryReturnsAWinningTakeThatIsNotTheFirst() async throws {
+                let runtime = try await CaramelTiny.runtime(vocoderRates: [8, 10])
+                let text = "The cat sat on the mat. That hat sat. The mat."
+                /// The takes of a seed and the index of the best, when every take has a score.
+                @CaramelDevice func scored(seed: UInt64) throws -> (takes: [CaramelTakeSelector.Take], best: Int)? {
+                    let plan = try wholePlan(text, seed: seed, masters: false)
+                    #expect(plan.segments.count == 1)
+                    let takes = try runtime.directTakes(of: plan)
+                    let reference = try #require(runtime.voices[plan.voice]).vector
+                    let terms = CaramelTakeSelector.terms(of: takes, reference: reference, sampleRate: 48_000)
+                    let scores = terms.compactMap { $0?.score }
+                    guard scores.count == takes.count else { return nil }
+                    let best = CaramelTakeSelector.best(of: takes, reference: reference, sampleRate: 48_000)
+                    // The winner is clear, and it is not the first take or a copy of it.
+                    guard best > 0, scores[best] - scores[0] > 0.05, takes[best].samples != takes[0].samples else {
+                        return nil
+                    }
+                    return (takes, best)
+                }
+                var found: (seed: UInt64, takes: [CaramelTakeSelector.Take], best: Int)?
+                for seed in UInt64(1) ... 40 {
+                    if let result = try await scored(seed: seed) {
+                        found = (seed, result.takes, result.best)
+                        break
+                    }
+                }
+                let (seed, takes, best) = try #require(found, "No seed gave a winner after the first take.")
+                let winner = takes[best].samples
+                #expect(winner.count >= 5_760)
+
+                let plain = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: try wholePlan(text, seed: seed, masters: false))
+                )
+                #expect(plain.count == 1)
+                #expect(plain[0].channels[0] == winner)
+                #expect(plain[0].channels[0] != takes[0].samples)
+
+                let mastered = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: try wholePlan(text, seed: seed))
+                )
+                #expect(mastered.count == 1)
+                #expect(mastered[0].channels[0] == CaramelMastering.master(winner, sampleRate: 48_000).samples)
+                #expect(
+                    mastered[0].channels[0] != CaramelMastering.master(takes[0].samples, sampleRate: 48_000).samples
+                )
+            }
+
+            /// A cancellation after a known patch ends the run there.
+            /// The next run can start while the cancelled executor is kept.
+            @Test func wholeRunCancelledAfterAPatchMakesNoMorePatches() async throws {
+                let runtime = try await CaramelTiny.runtime()
+                // The run has more than three patches, so the cancellation is in the middle of it.
+                let whole = StepLog()
+                _ = try await collect(await executor(runtime: runtime, plan: try wholePlan("The cat sat."), log: whole))
+                #expect(whole.values.contains(.patches(5)))
+
+                for takes in [1, 4] {
+                    let log = StepLog()
+                    let cancelled = await executor(
+                        runtime: runtime,
+                        plan: try wholePlan("The cat sat.", takes: takes),
+                        log: log,
+                        cancelsAfter: { $0 == .patches(3) }
+                    )
+                    let task = Task { try await cancelled.next() }
+                    await #expect(throws: CancellationError.self) { _ = try await task.value }
+                    #expect(log.values == [.patches(1), .patches(2), .patches(3)])
+                    #expect(runtime.admission.waitingCount == 0)
+
+                    // The cancelled executor still exists, and it does not hold the runtime.
+                    let pieces = try await collect(
+                        CaramelSpeechExecutor(runtime: runtime, plan: try wholePlan("The cat sat."))
+                    )
+                    #expect(pieces.count == 1)
+                    #expect(try await cancelled.next() == nil)
+                }
+            }
+
+            /// A cancellation ends the decoding of a take between two of its pieces.
+            @Test func wholeRunCancelledInTheDecodingStopsBetweenTwoPieces() async throws {
+                let runtime = try await CaramelTiny.runtime()
+                let framesPerPiece = CaramelSpeechExecutor.patchesPerDecodedPiece * 4
+                let text = "The cat sat on the mat. That hat sat. The mat."
+                // A take of this run has more frames than one piece.
+                let whole = StepLog()
+                _ = try await collect(await executor(runtime: runtime, plan: try wholePlan(text, takes: 1), log: whole))
+                let decoded = whole.values.filter { if case .decoded = $0 { true } else { false } }
+                #expect(decoded.first == .decoded(take: 0, frames: framesPerPiece))
+                #expect(decoded.count >= 2, "\(whole.values)")
+
+                let log = StepLog()
+                let cancelled = await executor(
+                    runtime: runtime,
+                    plan: try wholePlan(text, takes: 1),
+                    log: log,
+                    cancelsAfter: { $0 == .decoded(take: 0, frames: framesPerPiece) }
+                )
+                let task = Task { try await cancelled.next() }
+                await #expect(throws: CancellationError.self) { _ = try await task.value }
+                #expect(log.values.last == .decoded(take: 0, frames: framesPerPiece))
+                #expect(log.values.count { if case .decoded = $0 { true } else { false } } == 1)
+                #expect(runtime.admission.waitingCount == 0)
             }
 
             /// A cancelled task ends a whole run between two patches, and the next run can start.
@@ -241,13 +373,13 @@
                         count: plan.takes
                     )
                     while !takes.isFinished { runtime.advance(&takes) }
+                    let framesPerPiece = CaramelSpeechExecutor.patchesPerDecodedPiece * runtime.configuration.patchSize
                     let candidates = zip(takes.patches, takes.stopped).map { patches, stopped in
                         let frames = concatenated(patches, axis: 1)
-                        var none: CaramelVocoder.StreamState?
                         return CaramelTakeSelector.Take(
                             latents: frames.asArray(Float.self),
                             featureSize: runtime.configuration.featureSize,
-                            samples: runtime.vocoder.decode(frames, state: &none),
+                            samples: runtime.vocoder.decode(frames, framesPerPiece: framesPerPiece) { _ in },
                             stopped: stopped
                         )
                     }
@@ -445,7 +577,7 @@
                 var identities: [String: CaramelAssetStore.FileIdentity] = [:]
                 for file in CaramelCheckpoint.caramel2.files {
                     let identity = CaramelAssetStore.fileIdentity(directory.appending(path: file.path))
-                    identities[file.path] = try #require(identity)
+                    identities[file.path] = identity
                 }
                 return identities
             }

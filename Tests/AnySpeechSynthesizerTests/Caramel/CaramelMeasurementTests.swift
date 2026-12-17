@@ -108,6 +108,65 @@
             }
         }
 
+        /// The memory of MLX and the time to decode a long take: in pieces, as the executor decodes it,
+        /// and in one call, as the original does.
+        ///
+        /// The take has the latent frames of a real run, repeated to 320 patches, which are 51.2 seconds of audio.
+        @Test @CaramelDevice func longTakeDecoding() async throws {
+            let clock = ContinuousClock()
+            let runtime = try await CaramelFixture.installedRuntime()
+            let tokens = try runtime.tokens(for: Self.texts[1], tone: "", readsPauseTags: false)
+            var generation = try runtime.makeGeneration(
+                tokens: tokens,
+                voice: "caramel-2-female",
+                seed: 697,
+                stepCount: 7
+            )
+            var patches: [MLXArray] = []
+            while let patch = runtime.nextPatch(of: &generation) { patches.append(patch) }
+            let patchCount = 320
+            let run = concatenated(patches, axis: 1)
+            let repeats = (patchCount + patches.count - 1) / patches.count
+            let frames = concatenated([MLXArray](repeating: run, count: repeats), axis: 1)[
+                0...,
+                ..<(patchCount * runtime.configuration.patchSize),
+                0...
+            ]
+            eval(frames)
+            var start = clock.now
+            var pieces: [Float] = []
+            for patchesPerPiece in [2, 4, 8, 16, 32] {
+                runtime.releaseBuffers()
+                Memory.peakMemory = 0
+                start = clock.now
+                let samples = runtime.vocoder.decode(
+                    frames,
+                    framesPerPiece: patchesPerPiece * runtime.configuration.patchSize
+                ) { _ in }
+                // The test compares the samples of the executor's number of patches.
+                if patchesPerPiece == CaramelSpeechExecutor.patchesPerDecodedPiece { pieces = samples }
+                print(
+                    "measure: \(patchCount) patches in pieces of \(patchesPerPiece): "
+                        + "\(String(format: "%.2f", seconds(clock.now - start))) s, "
+                        + "MLX peak \(megabytes(Memory.peakMemory))"
+                )
+            }
+
+            runtime.releaseBuffers()
+            Memory.peakMemory = 0
+            start = clock.now
+            var none: CaramelVocoder.StreamState?
+            let whole = runtime.vocoder.decode(frames, state: &none)
+            print(
+                "measure: \(patchCount) patches in one call: "
+                    + "\(String(format: "%.2f", seconds(clock.now - start))) s, MLX peak \(megabytes(Memory.peakMemory))"
+            )
+            #expect(pieces.count == whole.count)
+            let difference = zip(pieces, whole).reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+            print("measure: the greatest difference of a sample is \(difference)")
+            #expect(difference <= 1e-4)
+        }
+
         /// Writes the speech of each line of a text file, for a recognizer to transcribe.
         ///
         /// `CARAMEL_AUDIO_TEXTS` names the file, and `CARAMEL_AUDIO_DIR` the directory for the WAV files.

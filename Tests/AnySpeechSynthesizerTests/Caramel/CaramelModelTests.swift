@@ -271,6 +271,39 @@
                 #expect(worst <= 1e-5, "The greatest difference is \(worst).")
             }
 
+            /// A whole take is decoded in pieces of a number of frames, with a state of its own,
+            /// and a failure after a piece stops the decoding.
+            @Test func vocoderDecodesATakeInPiecesOfALimitedLength() throws {
+                let configuration = try CaramelTiny.configuration()
+                let vocoder = try CaramelTiny.vocoder(configuration)
+                let latents = CaramelTiny.random("take", [1, 11, configuration.featureSize], scale: 1)
+                var none: CaramelVocoder.StreamState?
+                let whole = vocoder.decode(latents, state: &none)
+
+                var pieces: [Int] = []
+                let samples = vocoder.decode(latents, framesPerPiece: 4) { pieces.append($0) }
+                // Eleven frames are pieces of four, four, and three frames.
+                #expect(pieces == [4, 8, 11])
+                #expect(samples.count == whole.count)
+                let worst = zip(samples, whole).map { abs($0 - $1) }.max() ?? 0
+                #expect(worst <= 1e-5, "The greatest difference is \(worst).")
+                // A take that is no longer than one piece is one call, which gives the same samples again.
+                #expect(
+                    vocoder.decode(latents, framesPerPiece: 11) { _ in }
+                        == vocoder.decode(latents, framesPerPiece: 64) { _ in }
+                )
+
+                struct Stop: Error {}
+                var count = 0
+                #expect(throws: Stop.self) {
+                    _ = try vocoder.decode(latents, framesPerPiece: 4) { _ in
+                        count += 1
+                        throw Stop()
+                    }
+                }
+                #expect(count == 1)
+            }
+
             /// A vocoder file with a tensor of another form is refused.
             @Test func vocoderRefusesTensorsThatDoNotFit() throws {
                 let configuration = try CaramelTiny.configuration()

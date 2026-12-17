@@ -143,9 +143,9 @@ try await speech.value
 
 Each element is the next part of the text, not all of the text so far.
 Elements can end anywhere, even inside a word.
-The synthesizer speaks one sentence at a time, with the same voice and options;
-Caramel-2 can speak up to three sentences in one run, as its section describes.
-It starts a sentence when the next one's first letter arrives or the text ends,
+The synthesizer speaks one sentence in each run of the model, with the same voice and options.
+Caramel-2 is the exception: it speaks up to three complete sentences in one run, as its section describes.
+A sentence is ready when the next one's first letter arrives or its line or the text ends,
 and cuts sentences longer than 300 characters at a space.
 The cuts don't depend on where elements end.
 A sentence without letters or digits, such as a lone emoji, is skipped.
@@ -420,7 +420,7 @@ The port is of revision `c9d3330b16626cbbf49339387c67386326aed792`.
 
 | | |
 | --- | --- |
-| Audio | Mono at 48 kHz, in pieces of 320 ms; the last piece of a sentence can be 160 ms |
+| Audio | Mono at 48 kHz. A stream or playback has pieces of 320 ms, and the last piece of a run can be 160 ms. A file or a single value has one piece for each run. |
 | Voices | `caramel-2-female` (the default) and `caramel-2-male` |
 | Markup | Plain text, and text with pause tags |
 | Rate and pitch | One speed and one pitch; the model ignores `rate` and `pitch` |
@@ -462,7 +462,12 @@ try await synthesizer.speak("I can't believe you remembered.", options: options)
 The model has no other tone, because Cloudy states results for these six only.
 `Tone(named:)` gives the tone with one of the six names, and `nil` for another name.
 The custom options also set the `seed` of the noise and the number of sampling `steps`.
-The same text, voice, tone, steps, and seed give the same speech on one machine.
+The same text, voice, tone, steps, seed, and number of takes give the same speech on one machine,
+when the text has the same runs.
+A file with one take can be another reading than a file with four, because the take that scores best
+is not always the first.
+The runs of a text that arrives in pieces depend on when its sentences arrive,
+so the same text can give other speech from one time to the next.
 
 #### Text and pauses
 
@@ -472,13 +477,14 @@ It makes more mistakes in long text,
 so the model speaks a text in runs of up to three sentences and no more than 300 characters,
 as Cloudy's model card asks.
 Intonation doesn't carry from one run to the next.
-A run of a text that arrives in pieces never waits for text that has not arrived.
-It starts with the sentences that are complete at that time, with the same limits,
-so the first sentence is spoken alone when the second is not complete yet.
+For a text that arrives in pieces, a run starts when one or more complete sentences are ready:
+it has those sentences, with the same limits, and it does not wait for further text to fill the run.
+So the first sentence is spoken alone when the second is not complete yet.
+A sentence is complete only when the first letter of the next sentence arrives, or its line or the text ends,
+so the last sentence so far does wait for one of these.
 While the model speaks a run, the synthesizer reads further elements,
 so the sentences that arrive during a run share the next run.
 It stops reading when it has 600 UTF-16 code units or more after the text of the current run.
-The last sentence of a text is complete only when the text ends or its line ends.
 
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.
@@ -506,9 +512,9 @@ The function puts a space in place of each special token and each pause tag.
 
 #### Streaming
 
-The model makes each piece of audio when the synthesizer asks for it.
-The model makes audio in patches of 160 ms, and a piece is two patches.
-The last piece of a sentence has one patch when the sentence has an odd number of them.
+In a stream or playback, the model makes each piece of audio when the synthesizer asks for it.
+The model makes audio in patches of 160 ms, and a piece of a stream is two patches.
+The last piece of a run has one patch when the run has an odd number of them.
 A stream or playback uses 7 sampling steps for each patch,
 and a file or a single value uses 16, as `stream` and `generate` do in Cloudy's code.
 Cancellation takes effect after the patch in progress.
@@ -571,9 +577,11 @@ and compiles the model's steps: with the weights loaded, its first audio came af
 Mastering does not add a measurable time: a file with one take has the speed of a stream with 16 steps.
 
 The loaded weights use 2.3 GB.
-Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.6 GB with one take
-and 4.4 GB with four takes.
+Writing a file of 5 s with the `speak` command had a peak memory footprint of 3.5 GB with one take
+and 3.4 GB with four takes.
 A stream of the same text had a peak of 2.7 GB in MLX's own count.
+The vocoder decodes a take 4 patches at a time, because the memory of one call grows with its length:
+for a take of 320 patches (51 s), MLX's peak was 3.0 GB in such pieces and 10.2 GB in one call.
 Runs share the loaded weights.
 The weights stay loaded for 30 seconds after the last request is released,
 which can be later than the end of its audio.
@@ -629,9 +637,12 @@ These rates are 2 to 9 wrong words of 144, so the differences between them are w
 Caramel-2's code and weights are under the Apache License, Version 2.0.
 An app built with the `MLX` trait contains this port of Caramel-2's code in compiled form.
 Such an app distributes a work derived from that code, also when its users download the weights.
-Include the text of the Apache License and the attribution in this package's [NOTICE](NOTICE) file
-with the app, for example in its acknowledgments.
-The model's `attribution` holds the same attribution.
+Include this package's complete [NOTICE](NOTICE) file and its [LICENSE](LICENSE) file,
+which is the Apache License, Version 2.0, with the app, for example in its acknowledgments.
+The NOTICE file has Caramel-2's attribution and the MIT license of pyloudnorm,
+whose loudness meter the port contains; that license must go with every copy.
+The model's `attribution` is the credit of the model only, for an app to show.
+It does not replace the NOTICE file.
 
 The package downloads the weights and doesn't contain them.
 An app that bundles the weights or hosts a copy also distributes the weights,

@@ -43,7 +43,8 @@ only with the MLX package trait:
 Changes from the original: the code is rewritten in Swift for MLX Swift; the
 byte-pair encoder is new code that replaces the tokenizers package; a run
 makes one patch for each call; the noise of a run comes from a key of its own;
-the text is spoken in runs of up to three sentences; the signal processing of
+the text is spoken in runs of up to three sentences; a whole take is decoded a
+few patches at a time; the signal processing of
 SciPy, NumPy, and pyloudnorm is new code in Swift; and the mastering does not
 encode the audio with Opus.
 Each adapted file starts with a notice that states its source and its changes.
@@ -97,5 +98,6 @@ An application that distributes the weights, or a changed copy of them,
 must include that license and that notice.
 
 An application that is built with the MLX package trait contains the adapted
-code above in compiled form. It must include the license and the notice above
+code above in compiled form, with the loudness meter adapted from pyloudnorm.
+It must include the Apache License, the notice above, and pyloudnorm's license
 with the application, also when its users download the weights themselves.

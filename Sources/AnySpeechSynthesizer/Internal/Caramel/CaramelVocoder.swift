@@ -163,6 +163,38 @@
             return conv1d(x, weight, stride: 1, padding: 0, dilation: dilation, groups: groups) + bias
         }
 
+        /// Decodes the latent frames of a whole take to samples, a limited number of frames in each call.
+        ///
+        /// The memory of one call grows with its frames: a transposed convolution makes a matrix
+        /// with a row for each of its output samples. So a take is decoded in pieces, as a stream is,
+        /// with a state that starts with the take. The samples are those of one call for all frames,
+        /// to the rounding of the sums.
+        ///
+        /// - Parameters:
+        ///   - latents: Latent frames, with the shape `[1, frames, featureSize]`.
+        ///   - framesPerPiece: The most frames of one call.
+        ///   - afterPiece: A function that the decoder calls after each piece, with the number of frames
+        ///     that are decoded. An error that it throws stops the decoding.
+        /// - Returns: `frames * samplesPerFrame` samples.
+        func decode(
+            _ latents: MLXArray,
+            framesPerPiece: Int,
+            afterPiece: (Int) throws -> Void
+        ) rethrows -> [Float] {
+            let frameCount = latents.dim(1)
+            var state: StreamState? = StreamState()
+            var samples: [Float] = []
+            samples.reserveCapacity(frameCount * samplesPerFrame)
+            var start = 0
+            while start < frameCount {
+                let end = min(start + max(framesPerPiece, 1), frameCount)
+                samples += decode(latents[0..., start ..< end, 0...], state: &state)
+                try afterPiece(end)
+                start = end
+            }
+            return samples
+        }
+
         /// Decodes latent frames to samples.
         ///
         /// - Parameters:

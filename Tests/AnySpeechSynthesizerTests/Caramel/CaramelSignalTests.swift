@@ -43,9 +43,23 @@
             var peak: Double?
             var step: Int?
             var samples: [Double]?
+            /// The first sample of a quiet part that goes to the end of the signal, and its gain.
+            var quiet_from: Int?
+            var quiet_gain: Float?
+            /// The first sample of a click, the number of its samples, and their level.
+            var click_at: Int?
+            var click_count: Int?
+            var click_level: Float?
 
             var voice: [Float] {
-                CaramelSignalFixture.voice(count: count, pitch: pitch, seed: seed, gain: gain)
+                var samples = CaramelSignalFixture.voice(count: count, pitch: pitch, seed: seed, gain: gain)
+                if let quiet_from, let quiet_gain {
+                    for index in quiet_from ..< samples.count { samples[index] *= quiet_gain }
+                }
+                if let click_at, let click_count, let click_level {
+                    for index in click_at ..< click_at + click_count { samples[index] = click_level }
+                }
+                return samples
             }
         }
 
@@ -186,7 +200,7 @@
 
         /// The loudness is that of pyloudnorm's meter for ITU-R BS.1770.
         @Test func integratedLoudnessIsThatOfPyloudnorm() {
-            #expect(fixture.loudness.count == 8)
+            #expect(fixture.loudness.count == 10)
             for item in fixture.loudness {
                 var samples = item.voice.map(Double.init)
                 samples += [Double](repeating: 0, count: max(0, 19200 - samples.count))
@@ -203,7 +217,7 @@
 
         /// The mastering gives the samples of `_master_audio` without its Opus step.
         @Test func masteringGivesTheSamplesOfPython() throws {
-            #expect(fixture.masters.count == 8)
+            #expect(fixture.masters.count == 10)
             for item in fixture.masters {
                 let input = item.voice
                 let result = CaramelMastering.master(input, sampleRate: 48000)
@@ -222,6 +236,31 @@
             }
         }
 
+        /// Two signals reach parts of the code that the others do not: the limiter and the relative gate.
+        @Test func fixturesHaveAPeakForTheLimiterAndAPartForTheRelativeGate() throws {
+            // The gain to -16 LUFS puts the click far above the ceiling, so the limiter lowers it.
+            let click = try #require(fixture.masters.first { $0.name == "click" })
+            let before = try #require(click.before)
+            let gain = pow(10, min(-16 - before, 24) / 20)
+            #expect(gain * Double(try #require(click.click_level)) > 4 * CaramelMastering.ceiling)
+            let mastered = CaramelMastering.master(click.voice, sampleRate: 48000).samples
+            let at = try #require(click.click_at)
+            #expect(mastered[at ..< at + 24].allSatisfy { abs(Double($0)) <= CaramelMastering.ceiling + 1e-6 })
+            #expect(Double(abs(mastered[at + 12])) > 0.5 * CaramelMastering.ceiling)
+
+            // The quiet part is above the absolute gate of -70 LUFS and under the relative gate,
+            // so the loudness of the signal is that of its first second, and not that of all its blocks.
+            let quiet = try #require(fixture.loudness.first { $0.name == "quiet part" })
+            let all = quiet.voice.map(Double.init)
+            let from = try #require(quiet.quiet_from)
+            let whole = CaramelSignal.integratedLoudness(all, sampleRate: 48000)
+            let loud = CaramelSignal.integratedLoudness(Array(all[..<from]), sampleRate: 48000)
+            let tail = CaramelSignal.integratedLoudness(Array(all[from...]), sampleRate: 48000)
+            #expect(tail > -70 && tail < whole - 10)
+            #expect(abs(whole - loud) < 1.5)
+            #expect(abs(whole - (try #require(quiet.lufs))) < 1e-6)
+        }
+
         /// The mastering brings speech to -16 LUFS, and keeps every sample under the ceiling of -1.35 dB.
         @Test func masteringReachesTheTargetUnderTheCeiling() throws {
             let ceiling = Float(pow(10, -1.35 / 20))
@@ -233,7 +272,12 @@
                 samples += [Double](repeating: 0, count: max(0, 19200 - samples.count))
                 let loudness = CaramelSignal.integratedLoudness(samples, sampleRate: 48000)
                 #expect(abs(loudness - after) < 1e-4, "\(item.name)")
-                #expect(abs(loudness - -16) < 0.06, "\(item.name)")
+                if item.click_at == nil {
+                    #expect(abs(loudness - -16) < 0.06, "\(item.name)")
+                } else {
+                    // The limiter lowers the samples around the click, so the result is under the target.
+                    #expect(loudness < -16 && loudness > -17, "\(item.name)")
+                }
             }
             // A signal with no sample of 0.001 or more is returned as it is.
             let quiet = [Float](repeating: 0.0005, count: 4800)

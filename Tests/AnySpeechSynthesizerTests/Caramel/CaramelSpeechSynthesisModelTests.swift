@@ -139,7 +139,7 @@
 
         /// The synthesizer joins the sentences that wait in a text in pieces, up to the limit of a whole text.
         @Test func modelJoinsUpToThreeWaitingSentences() throws {
-            let joining = try #require(model as? any SentenceJoiningModel)
+            let joining: any SentenceJoiningModel = model
             #expect(joining.maximumSentencesPerRun == CaramelPlan.maximumSentencesPerRun)
             #expect(joining.maximumSentencesPerRun == 3)
         }

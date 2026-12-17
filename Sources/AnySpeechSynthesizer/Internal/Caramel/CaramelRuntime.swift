@@ -2,10 +2,11 @@
 // revision c9d3330b16626cbbf49339387c67386326aed792),
 // Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so), licensed under the Apache License, Version 2.0.
 // It ports the loading of the files in `CaramelEngine.__init__`, and `CaramelEngine._get_schedule`,
-// `_patches`, and the tone prefix of `_prepare_prefix` in `caramel.py`.
+// `_patches`, `_patches_batch`, the takes of `generate`, and the tone prefix of `_prepare_prefix` in `caramel.py`.
 // This file was changed from the original:
 // the code is rewritten in Swift for MLX Swift; a run is a value that makes one patch for each call,
 // where the original has a generator; the noise comes from a key for each run and not from MLX's global state;
+// the vocoder decodes a whole take a few patches at a time, where the original decodes it in one call;
 // the code sets no memory limit; and the thread, the sharing of the loaded weights, and the queue of runs are new.
 // See the NOTICE file.
 
@@ -734,6 +735,26 @@
         /// The number of patches in a piece of audio: 320 milliseconds, as in the original's `stream`.
         static let patchesPerPiece = 2
 
+        /// The most patches that the vocoder decodes in one call for a whole take: 0.64 seconds of audio.
+        ///
+        /// The vocoder's memory for one call grows with the patches of the call,
+        /// so this number limits the memory of a long take.
+        /// For a take of 320 patches, MLX's peak was 3.0 GB with 4 patches in a call, 5.1 GB with 16,
+        /// and 10.2 GB with all in one call, and 4 or 8 patches took the least time.
+        nonisolated static let patchesPerDecodedPiece = 4
+
+        /// A step of a whole run, which a test can follow.
+        enum WholeRunStep: Sendable, Equatable {
+            /// The model made a patch of every take that has not ended. The value is the number of such steps.
+            case patches(Int)
+            /// The vocoder decoded a piece of a take. The values are the take's index and its decoded frames.
+            case decoded(take: Int, frames: Int)
+        }
+
+        /// A function that the executor calls after each step of a whole run, for tests.
+        /// The executor checks for a cancellation after the call.
+        var afterWholeRunStep: (@Sendable (WholeRunStep) -> Void)?
+
         private let runtime: CaramelRuntime
         private let plan: CaramelPlan
         /// The index of the segment that the next run speaks.
@@ -810,7 +831,8 @@
         /// unless the plan has no mastering.
         ///
         /// This is `generate` of the original for one text. The takes are a batch of the model,
-        /// the vocoder decodes each take in one call, and the scores and the mastering compute on the CPU.
+        /// the vocoder decodes each take in pieces of ``patchesPerDecodedPiece`` patches,
+        /// and the scores and the mastering compute on the CPU.
         ///
         /// - Returns: The audio of the run, or `nil` after the last run.
         private func nextWholeRun() throws -> AudioSamples? {
@@ -838,8 +860,11 @@
                     count: plan.takes
                 )
                 try Task.checkCancellation()
+                var count = 0
                 while !takes.isFinished {
                     runtime.advance(&takes)
+                    count += 1
+                    afterWholeRunStep?(.patches(count))
                     try Task.checkCancellation()
                 }
                 latents = zip(takes.patches, takes.stopped).map { (concatenated($0, axis: 1), $1) }
@@ -854,15 +879,21 @@
                 var patches: [MLXArray] = []
                 while let patch = runtime.nextPatch(of: &generation) {
                     patches.append(patch)
+                    afterWholeRunStep?(.patches(patches.count))
                     try Task.checkCancellation()
                 }
                 // The original counts one take as a take that stopped.
                 latents = [(concatenated(patches, axis: 1), true)]
             }
             var takes: [CaramelTakeSelector.Take] = []
-            for (frames, stopped) in latents {
-                var none: CaramelVocoder.StreamState?
-                let samples = runtime.vocoder.decode(frames, state: &none)
+            // The original decodes a take in one call. A long take then needs gigabytes for one matrix,
+            // so each take is decoded in pieces here, and a cancellation ends the run between two pieces.
+            let framesPerPiece = Self.patchesPerDecodedPiece * runtime.configuration.patchSize
+            for (index, (frames, stopped)) in latents.enumerated() {
+                let samples = try runtime.vocoder.decode(frames, framesPerPiece: framesPerPiece) { decoded in
+                    afterWholeRunStep?(.decoded(take: index, frames: decoded))
+                    try Task.checkCancellation()
+                }
                 takes.append(
                     CaramelTakeSelector.Take(
                         latents: frames.asType(.float32).asArray(Float.self),
@@ -871,7 +902,6 @@
                         stopped: stopped
                     )
                 )
-                try Task.checkCancellation()
             }
             latents = []
             runtime.releaseBuffers()

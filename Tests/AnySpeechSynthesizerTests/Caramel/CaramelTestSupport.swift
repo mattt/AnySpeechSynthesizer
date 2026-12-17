@@ -88,6 +88,30 @@
             return samples
         }
 
+        /// The takes of a plan's first run as the executor makes them: the batch of the model,
+        /// each take decoded in pieces of the executor's length.
+        func directTakes(of plan: CaramelPlan) throws -> [CaramelTakeSelector.Take] {
+            let tokens = try tokens(for: plan.segments[0], tone: plan.tone, readsPauseTags: plan.readsPauseTags)
+            var takes = try makeTakes(
+                tokens: tokens,
+                voice: plan.voice,
+                seed: plan.seed,
+                stepCount: plan.steps,
+                count: plan.takes
+            )
+            while !takes.isFinished { advance(&takes) }
+            let framesPerPiece = CaramelSpeechExecutor.patchesPerDecodedPiece * configuration.patchSize
+            return zip(takes.patches, takes.stopped).map { patches, stopped in
+                let frames = concatenated(patches, axis: 1)
+                return CaramelTakeSelector.Take(
+                    latents: frames.asType(.float32).asArray(Float.self),
+                    featureSize: configuration.featureSize,
+                    samples: vocoder.decode(frames, framesPerPiece: framesPerPiece) { _ in },
+                    stopped: stopped
+                )
+            }
+        }
+
         /// The greatest difference of two signals, as a part of the greatest value of the second.
         nonisolated static func relativeDifference(_ value: [Float], _ reference: [Float]) -> Float {
             guard value.count == reference.count else { return .infinity }
@@ -324,8 +348,19 @@
         }
 
         /// A runtime with the small model, the small tokenizer of the fixtures, and two voices.
-        @CaramelDevice static func runtime(compiles: Bool = true) throws -> CaramelRuntime {
-            let configuration = try configuration()
+        ///
+        /// - Parameter vocoderRates: The rates of the vocoder's two blocks. A frame has their product in samples,
+        ///   so greater rates give a take enough samples for a score.
+        @CaramelDevice static func runtime(
+            compiles: Bool = true,
+            vocoderRates: [Int] = [2, 3]
+        ) throws -> CaramelRuntime {
+            let configuration = try configuration(
+                configurationJSON.replacingOccurrences(
+                    of: "\"vocoder_rates\": [2, 3]",
+                    with: "\"vocoder_rates\": \(vocoderRates)"
+                )
+            )
             let backbone = configuration.backbone
             var voiceArrays: [String: MLXArray] = [:]
             for (voice, length) in [("caramel-2-female", 5), ("caramel-2-male", 3)] {

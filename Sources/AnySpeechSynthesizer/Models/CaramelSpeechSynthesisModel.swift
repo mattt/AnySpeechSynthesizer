@@ -50,8 +50,10 @@
     /// as Cloudy's model card asks, and of no more than 300 characters.
     /// A longer sentence has the same cuts as in a text that arrives in pieces.
     /// Each run is new, with the same seed. Intonation does not carry from one run to the next.
-    /// A run of a text that arrives in pieces never waits for text that has not arrived:
-    /// it has the sentences that are complete when it starts, with the same limits.
+    /// For a text that arrives in pieces, a run starts when one or more complete sentences are ready.
+    /// It has those sentences, with the same limits, and it does not wait for further text to fill the run.
+    /// A sentence is complete only when the first letter of the next sentence arrives,
+    /// or its line or the text ends, so the last sentence so far does wait for one of these.
     /// The synthesizer reads further text while the model speaks,
     /// so the sentences that arrive during a run share the next run.
     ///
@@ -72,10 +74,12 @@
     ///
     /// ## Audio
     ///
-    /// The audio is mono at 48 kHz. The model makes it in patches of 160 milliseconds, and a piece is two patches.
-    /// The last piece of a sentence has one patch when the sentence has an odd number of them.
-    /// The model makes each piece when the synthesizer asks for it,
+    /// The audio is mono at 48 kHz. The model makes it in patches of 160 milliseconds.
+    /// In a stream or playback, a piece is two patches,
+    /// and the last piece of a run has one patch when the run has an odd number of them.
+    /// The model makes each such piece when the synthesizer asks for it,
     /// so a stream starts to play before the text is spoken, and a slow reader holds no audio back.
+    /// A file or one value has one piece for each run.
     /// A stream or playback uses 7 sampling steps for each patch, and a file or one value uses 16,
     /// as `stream` and `generate` do in Cloudy's code.
     /// Set ``CustomSynthesisOptions/steps`` to choose.
@@ -117,8 +121,11 @@
     /// Caramel-2's code and weights have the Apache License, Version 2.0.
     /// An app that is built with the `MLX` trait contains this port of Caramel-2's code in compiled form,
     /// so it distributes a work derived from that code, also when its users download the weights.
-    /// Include the text of the license and the attribution in this package's `NOTICE` file with the app,
-    /// for example in its acknowledgments. ``attribution`` holds the same attribution.
+    /// Include this package's complete `NOTICE` file and its `LICENSE` file,
+    /// which is the Apache License, Version 2.0, with the app, for example in its acknowledgments.
+    /// The `NOTICE` file has Caramel-2's attribution and the MIT license of pyloudnorm,
+    /// whose loudness meter the port contains.
+    /// ``attribution`` is the credit of the model only, and it does not replace the `NOTICE` file.
     ///
     /// The package downloads the weights from Hugging Face and does not contain them.
     /// An app that contains the weights, or hosts a copy of them, also distributes the weights,
@@ -207,7 +214,9 @@
 
             /// The seed of the noise that the model starts each piece of audio from.
             ///
-            /// The same text, voice, tone, steps, and seed give the same speech on one machine.
+            /// The same text, voice, tone, steps, seed, and number of takes give the same speech on one machine,
+            /// when the text has the same runs. The runs of a text that arrives in pieces depend on
+            /// when its sentences arrive.
             /// Another seed gives another reading of the text.
             /// The default of `nil` is 697, the seed of Cloudy's code.
             public var seed: UInt64?
@@ -292,7 +301,10 @@
             ),
         ]
 
-        /// The attribution and license of the model, for an app to show.
+        /// The credit of the model and the name of its license, for an app to show.
+        ///
+        /// The text credits Cloudy and OpenBMB only. An app that is built with the `MLX` trait
+        /// must also include the package's complete `NOTICE` file, which has more than this text.
         public var attribution: String? {
             """
             Caramel-2. Copyright 2026 Cloudy Softwares Inc. (https://cloudy.so). \

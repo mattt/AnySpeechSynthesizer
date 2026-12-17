@@ -270,15 +270,15 @@ public struct SpeechSynthesizer: Sendable {
     /// ```
     ///
     /// The synthesizer speaks the text sentence by sentence, in runs of the model with the same voice and options.
-    /// A run is one sentence, unless the model joins sentences as the Caramel-2 model does.
-    /// It speaks a sentence when the first letter of the next sentence has arrived,
+    /// A run is one sentence, with one exception: the Caramel-2 model joins sentences, as described below.
+    /// A sentence is ready to speak when the first letter of the next sentence has arrived,
     /// or when the line or the text ends, because the last sentence so far can still grow.
     /// A sentence of more than 300 characters is cut at a space.
     /// The sentences do not depend on where the elements end.
     ///
     /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
-    /// A run starts with the sentences that are complete in the text that has arrived:
-    /// it does not wait for a sentence that has not arrived.
+    /// A run starts when one or more sentences are ready, with the sentences that are ready then:
+    /// it does not wait for further text to fill the run.
     /// For this model, the stream also reads further elements while the model speaks a run,
     /// so the sentences that arrive during a run can share the next run.
     /// It stops reading when it has 600 UTF-16 code units or more after the text of the current run,
