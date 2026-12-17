@@ -270,9 +270,10 @@ public struct SpeechSynthesizer: Sendable {
     /// ```
     ///
     /// The synthesizer speaks one sentence at a time, each in a run of the model with the same voice and options.
-    /// It speaks a sentence when the start of the next sentence has arrived, or when the text ends,
-    /// because the last sentence so far can still grow.
-    /// Text of more than 300 characters that does not end a sentence is cut at a space.
+    /// It speaks a sentence when the first letter of the next sentence has arrived,
+    /// or when the line or the text ends, because the last sentence so far can still grow.
+    /// A sentence of more than 300 characters is cut at a space.
+    /// The sentences do not depend on where the elements end.
     /// A sentence is what Foundation finds for the current locale,
     /// so an abbreviation with a period can end a run early.
     /// The text is plain: markup such as SSML cannot be cut safely.

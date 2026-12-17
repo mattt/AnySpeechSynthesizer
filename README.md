@@ -131,8 +131,9 @@ try await speech.value
 Each element is the next part of the text, not all of the text so far.
 Elements can end anywhere, even inside a word.
 The synthesizer speaks one sentence at a time, with the same voice and options.
-It starts a sentence when the next one begins or the text ends,
-and cuts text that runs past 300 characters without ending a sentence at a space.
+It starts a sentence when the next one's first letter arrives or the text ends,
+and cuts sentences longer than 300 characters at a space.
+The cuts don't depend on where elements end.
 The text must be plain.
 
 The result is one utterance.

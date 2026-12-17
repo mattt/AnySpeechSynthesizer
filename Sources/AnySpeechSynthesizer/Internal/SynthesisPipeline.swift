@@ -100,7 +100,7 @@ struct SynthesisPipeline {
                 new = splitter.add(text)
             } else {
                 self.reader = nil
-                new = splitter.finish().map { [$0] } ?? []
+                new = splitter.finish()
             }
             // A reader can return from a long wait after the task was cancelled.
             try Task.checkCancellation()

@@ -15,9 +15,8 @@ private struct TextError: Error, Equatable {}
     /// Gives a text to a splitter in pieces, and returns every segment.
     func segments(of pieces: [String]) -> [Segment] {
         var splitter = SentenceSplitter()
-        var segments = pieces.flatMap { splitter.add($0) }
-        if let last = splitter.finish() { segments.append(last) }
-        return segments
+        let segments = pieces.flatMap { splitter.add($0) }
+        return segments + splitter.finish()
     }
 
     @Test func aSentenceIsCompleteWhenTheNextOneStarts() {
@@ -27,8 +26,8 @@ private struct TextError: Error, Equatable {}
         #expect(splitter.add(" ").isEmpty)
         #expect(splitter.add("How are") == [Segment(text: "Hello world. ", offset: 0)])
         #expect(splitter.add(" you? Fine") == [Segment(text: "How are you? ", offset: 13)])
-        #expect(splitter.finish() == Segment(text: "Fine", offset: 26))
-        #expect(splitter.finish() == nil)
+        #expect(splitter.finish() == [Segment(text: "Fine", offset: 26)])
+        #expect(splitter.finish().isEmpty)
     }
 
     @Test func aNumberThatGrowsIsNotCut() {
@@ -69,9 +68,64 @@ private struct TextError: Error, Equatable {}
         #expect(segments.allSatisfy { $0.text.count <= SentenceSplitter.maximumLength })
         #expect(segments.allSatisfy { $0.text.count > SentenceSplitter.maximumLength - 10 })
         #expect(segments.allSatisfy { $0.text.hasSuffix(" ") && $0.text.hasPrefix("word") })
-        if let last = splitter.finish() { segments.append(last) }
+        segments += splitter.finish()
         #expect(segments.map(\.text).joined() == words.map { $0 + " " }.joined())
         #expect(zip(segments, segments.dropFirst()).allSatisfy { $0.offset + $0.text.utf16.count == $1.offset })
+    }
+
+    @Test func aLongSentenceHasTheSameCutsWhenItArrivesWhole() {
+        let letters = String(repeating: "a", count: 650)
+        let whole = segments(of: [letters + ". Next"])
+        #expect(whole.map(\.text.count) == [300, 300, 52, 4])
+        #expect(segments(of: [letters, ". Next"]) == whole)
+
+        // A sentence with spaces is cut at a space, in every sentence of an element.
+        let words = (0 ..< 80).map { "word\($0)" }.joined(separator: " ")
+        let text = "Short one. \(words). \(words)! Last."
+        let cut = segments(of: [text])
+        #expect(cut.map(\.text).joined() == text)
+        #expect(cut.allSatisfy { $0.text.count <= SentenceSplitter.maximumLength })
+        #expect(cut.map(\.text.count) == [295, 297, 296, 225, 5])
+        #expect(segments(of: text.map { String($0) }) == cut)
+    }
+
+    @Test func theEndOfASentenceWaitsForTheLetterThatFollows() {
+        // After an opening bracket, a small letter continues the sentence and a capital letter starts one.
+        #expect(segments(of: ["One. (two)."]) == [Segment(text: "One. (two).", offset: 0)])
+        #expect(segments(of: ["One. (", "two)."]) == [Segment(text: "One. (two).", offset: 0)])
+        let two = [Segment(text: "One. ", offset: 0), Segment(text: "(Two).", offset: 5)]
+        #expect(segments(of: ["One. (Two)."]) == two)
+        #expect(segments(of: ["One. (", "Two)."]) == two)
+
+        var splitter = SentenceSplitter()
+        #expect(splitter.add("One. (").isEmpty)
+        #expect(splitter.add("\"").isEmpty)
+        #expect(splitter.add("T") == [Segment(text: "One. ", offset: 0)])
+        // The end of a line is the end of a sentence, whatever follows.
+        #expect(splitter.add("wo.\n") == [])
+        #expect(splitter.add("(") == [Segment(text: "(\"Two.\n", offset: 5)])
+        #expect(splitter.finish() == [Segment(text: "(", offset: 12)])
+    }
+
+    @Test(arguments: [
+        "One. (two). Three? \"Four,\" he said. It costs 3. 50 or 4.5 dollars. Dr. Smith is here.",
+        "First line\nsecond line.\n\n- A list. - Another.\n(end)",
+        "Wait... what? Yes! \u{1F600}! No. 3 apples. 4 Pears. \u{4F60}\u{597D}\u{3002}\u{4E16}\u{754C}\u{3002}",
+        "A " + String(repeating: "very ", count: 70) + "long sentence. (And) " + String(repeating: "b", count: 310)
+            + ". End",
+    ])
+    func everyCutOfATextInTwoPiecesGivesTheSameSegments(text: String) {
+        let whole = segments(of: [text])
+        // Each segment is at its offset in the text. A line with only whitespace is in no segment.
+        for segment in whole {
+            #expect(text[String.Index(utf16Offset: segment.offset, in: text)...].hasPrefix(segment.text))
+        }
+        #expect(whole.map(\.text).joined().filter { !$0.isWhitespace } == text.filter { !$0.isWhitespace })
+        for index in text.indices {
+            let parts = [String(text[..<index]), String(text[index...])]
+            #expect(segments(of: parts) == whole, "\(parts)")
+        }
+        #expect(segments(of: text.map { String($0) }) == whole)
     }
 
     @Test func textWithoutASpaceIsCutAtTheLimit() {

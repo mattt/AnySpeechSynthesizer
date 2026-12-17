@@ -9,8 +9,12 @@ import Foundation
 ///
 /// Text that does not end a sentence, such as a long list without punctuation,
 /// must not wait for its end.
-/// When the text after the last returned segment is longer than ``maximumLength``,
+/// When a sentence is longer than ``maximumLength``, complete or not,
 /// the splitter cuts it after the last whitespace in that length, or at that length when it has no whitespace.
+///
+/// The end of a sentence is not certain until a letter follows it:
+/// after "One. (", the text "two)." continues the sentence, and "Two)." starts a new one.
+/// The splitter waits for that letter, or for the end of the line or of the text.
 ///
 /// The segments are the whole text in order. The splitter does not return a segment that is only whitespace.
 struct SentenceSplitter {
@@ -31,11 +35,12 @@ struct SentenceSplitter {
     private var offset = 0
 
     /// Adds the next piece of the text, and returns the segments that are complete.
+    ///
+    /// The segments do not depend on where the pieces of the text end:
+    /// a text gives the same segments in one piece and in many.
     mutating func add(_ text: String) -> [Segment] {
         rest += text
         var segments: [Segment] = []
-
-        // Every sentence but the last is complete.
         var starts: [String.Index] = []
         rest.enumerateSubstrings(in: rest.startIndex..., options: [.bySentences, .substringNotRequired]) {
             _,
@@ -44,32 +49,61 @@ struct SentenceSplitter {
             _ in
             starts.append(enclosingRange.lowerBound)
         }
-        for (start, end) in zip(starts, starts.dropFirst()) {
-            take(String(rest[start ..< end]), into: &segments)
+        var consumed = rest.startIndex
+        for (index, start) in starts.enumerated() {
+            let isLast = index == starts.count - 1
+            let end = isLast ? rest.endIndex : starts[index + 1]
+            // The limit is for every sentence, so a long sentence has the same cuts when it arrives whole.
+            consumed = cut(rest[start ..< end], into: &segments)
+            // The last sentence can still grow.
+            guard !isLast, isFirm(rest[consumed ..< end], before: rest[end...]) else { break }
+            take(String(rest[consumed ..< end]), into: &segments)
+            consumed = end
         }
-        if let last = starts.last, starts.count > 1 {
-            rest = String(rest[last...])
-        }
-
-        // A sentence that does not end is cut at a space.
-        while rest.count > Self.maximumLength {
-            let limit = rest.index(rest.startIndex, offsetBy: Self.maximumLength)
-            var cut = limit
-            if let space = rest[..<limit].lastIndex(where: \.isWhitespace), space > rest.startIndex {
-                cut = rest.index(after: space)
-            }
-            take(String(rest[..<cut]), into: &segments)
-            rest = String(rest[cut...])
-        }
+        rest = String(rest[consumed...])
         return segments
     }
 
     /// Returns the text that remains when the text has ended, or `nil` when no text remains.
-    mutating func finish() -> Segment? {
+    ///
+    /// The text that remains is one sentence, with the characters after it that did not start a new sentence.
+    mutating func finish() -> [Segment] {
         var segments: [Segment] = []
-        take(rest, into: &segments)
+        let start = cut(rest[...], into: &segments)
+        take(String(rest[start...]), into: &segments)
         rest = ""
-        return segments.first
+        return segments
+    }
+
+    /// Whether the end of a sentence stays the end when more text arrives.
+    ///
+    /// The rules for sentences look past the characters that follow a full stop, to the next letter:
+    /// "One. (two)." is one sentence, and "One. (Two)." is two.
+    /// So the end is firm when a letter follows, or when the sentence ends its line.
+    private func isFirm(_ sentence: Substring, before following: Substring) -> Bool {
+        sentence.last?.isNewline == true || following.contains(where: \.isLetter)
+    }
+
+    /// Takes segments from the start of a sentence while it is longer than the limit.
+    ///
+    /// A cut is after the last whitespace in the limit, or at the limit when that part has no whitespace.
+    ///
+    /// - Returns: The start of the part of the sentence that remains, which is not longer than the limit.
+    private mutating func cut(_ sentence: Substring, into segments: inout [Segment]) -> String.Index {
+        var sentence = sentence
+        while let limit = sentence.index(
+            sentence.startIndex,
+            offsetBy: Self.maximumLength,
+            limitedBy: sentence.endIndex
+        ), limit < sentence.endIndex {
+            var end = limit
+            if let space = sentence[..<limit].lastIndex(where: \.isWhitespace), space > sentence.startIndex {
+                end = sentence.index(after: space)
+            }
+            take(String(sentence[..<end]), into: &segments)
+            sentence = sentence[end...]
+        }
+        return sentence.startIndex
     }
 
     /// Counts a segment's length, and keeps the segment when it has text to speak.
