@@ -145,8 +145,10 @@ Each element is the next part of the text, not all of the text so far.
 Elements can end anywhere, even inside a word.
 The synthesizer speaks one sentence in each run of the model, with the same voice and options.
 Caramel-2 is the exception: it speaks up to three complete sentences in one run, as its section describes.
-A sentence is ready when the next one's first letter arrives or its line or the text ends,
-and cuts sentences longer than 300 characters at a space.
+A sentence is ready to speak when the first letter of the next sentence arrives, or when the text ends.
+A sentence that ends its line is ready when text arrives after the line: the newline alone is not enough.
+Text of more than 300 characters with no end of a sentence is cut after its last space in that length,
+or at 300 characters when it has no space, and the part before the cut is ready at once.
 The cuts don't depend on where elements end.
 A sentence without letters or digits, such as a lone emoji, is skipped.
 Text with nothing but such sentences causes an `invalidText` error.
@@ -477,14 +479,17 @@ It makes more mistakes in long text,
 so the model speaks a text in runs of up to three sentences and no more than 300 characters,
 as Cloudy's model card asks.
 Intonation doesn't carry from one run to the next.
-For a text that arrives in pieces, a run starts when one or more complete sentences are ready:
-it has those sentences, with the same limits, and it does not wait for further text to fill the run.
-So the first sentence is spoken alone when the second is not complete yet.
-A sentence is complete only when the first letter of the next sentence arrives, or its line or the text ends,
-so the last sentence so far does wait for one of these.
+For a text that arrives in pieces, a run starts when one or more sentences are ready,
+as [Speak text as it arrives](#speak-text-as-it-arrives) defines it.
+The run has the sentences that are ready at that time and follow each other in the text, with the same limits.
+It does not wait for further text to fill the run,
+so the first sentence is spoken alone when the second is not ready yet.
+The last sentence so far is not ready, so it does wait: for the next letter, or for the end of the text.
+A sentence after one that is not spoken, such as a lone emoji, starts a run.
 While the model speaks a run, the synthesizer reads further elements,
-so the sentences that arrive during a run share the next run.
+so the sentences that become ready during a run share the next run.
 It stops reading when it has 600 UTF-16 code units or more after the text of the current run.
+It does not keep empty elements, and after 8 of them in a row it reads again only when a run needs text.
 
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.

@@ -272,17 +272,22 @@ public struct SpeechSynthesizer: Sendable {
     /// The synthesizer speaks the text sentence by sentence, in runs of the model with the same voice and options.
     /// A run is one sentence, with one exception: the Caramel-2 model joins sentences, as described below.
     /// A sentence is ready to speak when the first letter of the next sentence has arrived,
-    /// or when the line or the text ends, because the last sentence so far can still grow.
-    /// A sentence of more than 300 characters is cut at a space.
+    /// or when the text ends, because the last sentence so far can still grow.
+    /// A sentence that ends its line is ready when text arrives after the line; the newline alone is not enough.
+    /// Text of more than 300 characters with no end of a sentence is cut after its last whitespace in that length,
+    /// or at 300 characters when it has no whitespace, and the part before the cut is ready at once.
     /// The sentences do not depend on where the elements end.
     ///
     /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
-    /// A run starts when one or more sentences are ready, with the sentences that are ready then:
-    /// it does not wait for further text to fill the run.
+    /// A run starts when one or more sentences are ready. It has the sentences that are ready then
+    /// and follow each other in the text: it does not wait for further text to fill the run.
+    /// The last sentence so far is not ready, so it does wait for the next letter or the end of the text.
     /// For this model, the stream also reads further elements while the model speaks a run,
-    /// so the sentences that arrive during a run can share the next run.
+    /// so the sentences that become ready during a run can share the next run.
     /// It stops reading when it has 600 UTF-16 code units or more after the text of the current run,
     /// and continues when a run takes text. An element is never cut, so it can hold one element above that amount.
+    /// It does not keep empty elements, and after 8 of them, one after the other,
+    /// it reads again only when a run needs text.
     /// The system model speaks one sentence in each run.
     /// A sentence with no letter and no digit, such as one emoji or a punctuation mark alone,
     /// is not spoken, because a model can have no audio for it. The speech continues with the next sentence.
@@ -297,16 +302,19 @@ public struct SpeechSynthesizer: Sendable {
     /// For a model that speaks one sentence in each run, the stream asks for the next element
     /// only when it has no complete sentence to speak.
     /// A task of the stream iterates the sequence, so the sequence's iterator does not run on the caller's actor.
-    /// An error of the sequence ends the stream with that error, after the audio of the complete sentences
-    /// before it, also when the stream read the error during a run. The sentence that the error cut is not spoken.
+    /// An error of the sequence ends the stream with that error, after the audio of the sentences
+    /// that were ready before it, also when the stream read the error during a run.
+    /// The last sentence before the error was not ready, so it is not spoken.
     /// A text with nothing to speak, which includes a text with no letter and no digit,
     /// is an error of the kind ``SpeechSynthesisError/Kind/invalidText``, when the sequence ends.
     /// A sentence with words for which the model returns no audio is an error of the kind
     /// ``SpeechSynthesisError/Kind/invalidResult``.
     /// To stop, stop iterating or cancel the task.
-    /// A cancellation ends the stream at once, also during a wait for text, and it cancels the task
-    /// that iterates the sequence. That task ends when the sequence's iterator returns or throws
-    /// for the cancellation, as the iterators of `AsyncStream` and `URLSession` do.
+    /// A cancellation ends a wait for text at once, and it cancels the task that iterates the sequence.
+    /// That task ends when the sequence's iterator returns or throws for the cancellation,
+    /// as the iterators of `AsyncStream` and `URLSession` do.
+    /// While a model makes audio, the stream ends when the model returns from its call:
+    /// the Caramel-2 model checks for a cancellation after each patch of 160 ms.
     /// Each iteration of the stream iterates the sequence again,
     /// so iterate the stream once when the sequence can be read once.
     ///

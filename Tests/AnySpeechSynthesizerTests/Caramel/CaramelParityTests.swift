@@ -193,10 +193,25 @@
                 whole,
                 try CaramelParity.tensor("audio.whole", in: tensors).asArray(Float.self)
             )
-            print("parity: \(name) vocoder in pieces: \(stream), in one call: \(single)")
+            // A whole take is decoded four patches at a time, as the executor does for a file.
+            let taken = runtime.vocoder.decode(
+                frames,
+                framesPerPiece: CaramelSpeechExecutor.patchesPerDecodedPiece * runtime.configuration.patchSize
+            ) { _ in }
+            let take = CaramelParity.maximumDifference(
+                taken,
+                try CaramelParity.tensor("audio.whole", in: tensors).asArray(Float.self)
+            )
+            print(
+                "parity: \(name) vocoder in pieces: \(stream), in one call: \(single), "
+                    + "in pieces of \(CaramelSpeechExecutor.patchesPerDecodedPiece) patches: \(take)"
+            )
+            #expect(CaramelSpeechExecutor.patchesPerDecodedPiece == 4)
             #expect(pieces.count == item.sampleCount)
+            #expect(taken.count == item.sampleCount)
             #expect(stream <= CaramelParity.Tolerance.vocoder)
             #expect(single <= CaramelParity.Tolerance.vocoder)
+            #expect(take <= CaramelParity.Tolerance.vocoder)
         }
 
         /// The public interface, with the port's own noise: a stream has the number of samples of Python's run.
@@ -403,31 +418,39 @@
                 return samples
             }
             let first = "The birch canoe slid on the smooth planks, and the crew glued the sheet to the wall. "
-            // The end of the line completes the last sentence, so the three sentences are complete together.
-            let rest = "It was cold. The sky was grey. Nobody spoke.\n"
+            // The last sentence is complete only when the text ends.
+            let rest = "It was cold. The sky was grey. Nobody spoke."
             #expect(CaramelPlan.segments(of: rest, keepingPauseTags: false) == [rest])
 
-            let (text, continuation) = AsyncStream.makeStream(of: String.self)
+            let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+            let text = CountingText(base: base)
+            let events = Shared<[TextReadAhead.Event]>([])
             // The first sentence is complete with the first letter of the second.
             continuation.yield(first + "I")
             var pieces: [Float] = []
             var position: AVAudioFramePosition = 0
             var isFirst = true
-            for try await audio in synthesizer.streamSynthesis(of: text) {
-                #expect(audio.framePosition == position)
-                position += AVAudioFramePosition(audio.samples.frameCount)
-                pieces += audio.samples.channels[0]
-                if isFirst {
+            // The reader of the text is made in this task, so it reports its events here.
+            try await TextReadAhead.$observer.withValue({ event in events.update { $0.append(event) } }) {
+                for try await audio in synthesizer.streamSynthesis(of: text) {
+                    #expect(audio.framePosition == position)
+                    position += AVAudioFramePosition(audio.samples.frameCount)
+                    pieces += audio.samples.channels[0]
+                    guard isFirst else { continue }
+                    isFirst = false
                     // The rest of the text arrives word by word while the model speaks the first sentence.
                     // A stream that read an element only when it had no sentence would speak "It was cold." alone.
-                    for word in rest.dropFirst().split(separator: " ", omittingEmptySubsequences: false) {
-                        continuation.yield(word + " ")
+                    let words = rest.dropFirst().split(separator: " ").map(String.init)
+                    for (index, word) in words.enumerated() {
+                        continuation.yield(index == words.count - 1 ? word : word + " ")
                     }
+                    // The reader asks for the element after the last word, so it has all the words.
+                    // Then the text ends, and the reader has the end before this task asks for more audio.
+                    try await TestAudio.wait { text.requests.value == words.count + 2 }
                     continuation.finish()
-                    isFirst = false
+                    try await TestAudio.wait { events.value.last == .ended }
                 }
             }
-            // The pieces have a space after the end of the line, which is not spoken.
             let expected = try await samples(of: first) + samples(of: rest)
             #expect(pieces.count == expected.count)
             let difference = CaramelRuntime.relativeDifference(pieces, expected)
