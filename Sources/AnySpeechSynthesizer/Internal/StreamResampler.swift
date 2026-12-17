@@ -20,8 +20,17 @@ final class StreamResampler {
     private let converter: AVAudioConverter
     private let inputFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
-    private var pending: AVAudioPCMBuffer?
-    private var inputIsFinished = false
+    /// The input that the converter's block reads.
+    ///
+    /// The macOS 26 SDK declares the block as `Sendable`, and the macOS 27 SDK does not.
+    /// The converter calls the block during `convert(to:error:withInputFrom:)`, on the caller's thread,
+    /// so the block shares this object and does not capture the resampler.
+    private final class Input: @unchecked Sendable {
+        var pending: AVAudioPCMBuffer?
+        var isFinished = false
+    }
+
+    private let source = Input()
     /// Whether the converter can have output without new input.
     private var canHaveOutput = false
 
@@ -47,15 +56,15 @@ final class StreamResampler {
 
     /// Gives the next piece of the stream. Pull until `nil` before the next piece.
     func feed(_ input: AudioSamples) throws {
-        precondition(pending == nil, "Pull every frame before the next piece.")
+        precondition(source.pending == nil, "Pull every frame before the next piece.")
         guard input.frameCount > 0 else { return }
-        pending = try PCM.buffer(from: input, format: inputFormat)
+        source.pending = try PCM.buffer(from: input, format: inputFormat)
         canHaveOutput = true
     }
 
     /// States that the stream has no more input.
     func finishInput() {
-        inputIsFinished = true
+        source.isFinished = true
         canHaveOutput = true
     }
 
@@ -63,19 +72,19 @@ final class StreamResampler {
     func pull() throws -> AudioSamples? {
         guard canHaveOutput, !isEnded else { return nil }
         let ratio = outputFormat.sampleRate / inputFormat.sampleRate
-        let expected = (Double(pending?.frameLength ?? 0) * ratio).rounded(.up) + 64
+        let expected = (Double(source.pending?.frameLength ?? 0) * ratio).rounded(.up) + 64
         let capacity = AVAudioFrameCount(min(max(4096, expected), Double(Self.maximumBlock)))
         guard let chunk = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
             throw SpeechSynthesisError(kind: .backendFailure, message: "An audio buffer could not be allocated.")
         }
         var error: NSError?
-        let status = converter.convert(to: chunk, error: &error) { [self] _, inputStatus in
-            if let next = pending {
-                pending = nil
+        let status = converter.convert(to: chunk, error: &error) { [source] _, inputStatus in
+            if let next = source.pending {
+                source.pending = nil
                 inputStatus.pointee = .haveData
                 return next
             }
-            inputStatus.pointee = inputIsFinished ? .endOfStream : .noDataNow
+            inputStatus.pointee = source.isFinished ? .endOfStream : .noDataNow
             return nil
         }
         if let error { throw SpeechSynthesisError.backendFailure(underlying: error) }
