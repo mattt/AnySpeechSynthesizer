@@ -62,6 +62,12 @@ struct SynthesisPipeline {
     /// The newest piece, which waits for the markers that an engine reports after the audio.
     /// A run without markers holds no piece.
     private var held: SynthesizedAudio?
+    /// Whether the current executor has ended, and the pieces of its audio are still to return.
+    private var runIsEnding = false
+    /// The number of frames that the current executor has returned.
+    private var runFrameCount = 0
+    /// The error of an executor, which the pipeline throws after the audio from before the error.
+    private var runError: (any Error)?
 
     init(model: any SpeechSynthesisModel, source: Source) {
         self.model = model
@@ -110,15 +116,21 @@ struct SynthesisPipeline {
                     if let audio = emit(samples) { return audio }
                     continue
                 }
-                if inputIsEnded {
+                if runIsEnding {
+                    // Every frame of the executor's audio is counted now, so its last markers have a piece.
                     if let last = held {
                         held = nil
                         return release(last, isLast: true)
                     }
+                    runIsEnding = false
+                    // The next executor says for itself whether it gives markers.
+                    givesMarkers = false
+                    markers = []
+                    if let runError { throw runError }
+                    continue
+                }
+                if inputIsEnded {
                     finish()
-                    guard position > 0 else {
-                        throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
-                    }
                     return nil
                 }
                 guard let executor else {
@@ -134,10 +146,22 @@ struct SynthesisPipeline {
                     hasText = true
                     textOffset = segment.offset
                     executorStart = inputDuration
+                    runFrameCount = 0
                     self.executor = try await model.makeExecutor(for: request)
                     continue
                 }
-                let samples = try await executor.next()
+                let samples: AudioSamples?
+                do {
+                    samples = try await executor.next()
+                } catch {
+                    guard !(error is CancellationError), !Task.isCancelled else { throw error }
+                    // The audio from before the error is valid. Return all of it, then throw the error.
+                    self.executor = nil
+                    runError = error
+                    try timeline?.finishRun()
+                    runIsEnding = true
+                    continue
+                }
                 // An executor can return from a long call after the task was cancelled.
                 try Task.checkCancellation()
                 if let new = executor.takeWordMarkers() {
@@ -155,11 +179,13 @@ struct SynthesisPipeline {
                 guard var samples else {
                     // Release the executor now, so that the engine frees its resources.
                     self.executor = nil
-                    // The next segment can arrive much later, so the audio of this one does not wait for it.
-                    if let last = held, reader != nil || !segments.isEmpty {
-                        held = nil
-                        return release(last, isLast: true)
+                    guard runFrameCount > 0 else {
+                        throw SpeechSynthesisError.invalidResult("The model returned no audio for the text.")
                     }
+                    // The next segment can arrive much later, so the audio of this one does not wait for it:
+                    // the converter returns the frames that it keeps for the input that follows.
+                    try timeline?.finishRun()
+                    runIsEnding = true
                     continue
                 }
                 try check(samples)
@@ -168,6 +194,7 @@ struct SynthesisPipeline {
                     samples.scale(by: Float(volume))
                 }
                 inputDuration += Double(samples.frameCount) / samples.sampleRate
+                runFrameCount += samples.frameCount
                 try timeline?.feed(samples)
             }
         } catch {

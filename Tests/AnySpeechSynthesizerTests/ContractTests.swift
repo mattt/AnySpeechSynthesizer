@@ -160,6 +160,28 @@ struct ContractTests {
         }
     }
 
+    @Test(arguments: [false, true], [24_000.0, 48_000.0, 16_000.0])
+    func allTheAudioFromBeforeAModelsErrorArrives(markers: Bool, sampleRate: Double) async throws {
+        var model = FakeModel()
+        model.failure = FakeEngineError(code: 42)
+        if markers { model.markers = [[SpeechSynthesisWordMarker(textRange: 0 ..< 5, time: 0.1)]] }
+        let stream = SpeechSynthesizer(model: model)
+            .streamSynthesis(of: "Hello.", options: SynthesisOptions(sampleRate: sampleRate))
+        var iterator = stream.makeAsyncIterator()
+        var frameCount = 0
+        var positions: [AVAudioFramePosition]?
+        await #expect(throws: FakeEngineError(code: 42)) {
+            while let piece = try await iterator.next() {
+                frameCount += piece.samples.frameCount
+                if let new = piece.wordMarkers { positions = (positions ?? []) + new.map(\.framePosition) }
+            }
+        }
+        // The model returned 3,000 frames at 24 kHz before its error.
+        #expect(frameCount == Int(0.125 * sampleRate))
+        #expect(positions == (markers ? [AVAudioFramePosition(0.1 * sampleRate)] : nil))
+        #expect(try await iterator.next() == nil)
+    }
+
     @Test func aModelsOwnErrorArrivesUnchanged() async throws {
         var model = FakeModel()
         model.failure = FakeEngineError(code: 42)

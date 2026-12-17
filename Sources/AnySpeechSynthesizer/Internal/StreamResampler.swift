@@ -200,6 +200,23 @@ struct TimelineResampler {
         }
     }
 
+    /// Ends the current run, so that the pulls return every frame of the input so far.
+    ///
+    /// A converter keeps its last frames until it has the input that follows them.
+    /// When that input can come much later, as the next sentence of a text in pieces does,
+    /// the caller ends the run. The input that follows starts a new run, with this run's end as its history.
+    mutating func finishRun() throws {
+        guard var current = run else { return }
+        previous = (current.tail, current.tail.first?.count ?? 0, current.rate)
+        current.target = index(at: inputEnd) - current.firstIndex
+        run = current
+        if let converter = current.converter {
+            converter.finishInput()
+            while let block = try convert() { ready.append(block) }
+        }
+        run = nil
+    }
+
     /// States that there is no more input.
     mutating func finishInput() {
         inputIsFinished = true

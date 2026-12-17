@@ -226,6 +226,93 @@ struct TextPiecesTests {
         #expect(try await iterator.next() == nil)
     }
 
+    /// A model as ``model(sampleRate:markers:)``, which reports a second marker for each text,
+    /// 0.1 ms before the end of the text's audio, with the end of the audio.
+    func modelWithLateMarkers() -> FakeModel {
+        var model = FakeModel()
+        model.speech = { request in
+            let count = request.text.string.utf16.count
+            let tone = TestAudio.tone(frameCount: count * 100, sampleRate: 10_000)
+            let pieces = stride(from: 0, to: tone.count, by: 250).map { start in
+                AudioSamples(Array(tone[start ..< min(start + 250, tone.count)]), sampleRate: 10_000)
+            }
+            var markers = [[SpeechSynthesisWordMarker]](repeating: [], count: pieces.count + 1)
+            markers[0] = [SpeechSynthesisWordMarker(textRange: 0 ..< 1, time: 0)]
+            markers[pieces.count] = [
+                SpeechSynthesisWordMarker(textRange: 1 ..< 2, time: Double(count) / 100 - 0.0001)
+            ]
+            return (pieces, markers)
+        }
+        return model
+    }
+
+    @Test(arguments: [10_000.0, 48_000.0, 8_000.0])
+    func allTheAudioOfASentenceArrivesBeforeAnErrorOfTheText(sampleRate: Double) async throws {
+        let text = AsyncThrowingStream<String, any Error> { continuation in
+            continuation.yield("One. Two")
+            continuation.finish(throwing: TextError())
+        }
+        let stream = SpeechSynthesizer(model: modelWithLateMarkers())
+            .streamSynthesis(of: text, options: SynthesisOptions(sampleRate: sampleRate))
+        var iterator = stream.makeAsyncIterator()
+        var frameCount = 0
+        var markers: [Marker] = []
+        await #expect(throws: TextError.self) {
+            while let piece = try await iterator.next() {
+                frameCount += piece.samples.frameCount
+                markers += piece.wordMarkers ?? []
+            }
+        }
+        // The sentence is 0.05 s. A converter keeps none of it for the text that follows.
+        #expect(frameCount == Int(0.05 * sampleRate))
+        #expect(markers.map(\.framePosition) == [0, AVAudioFramePosition((0.0499 * sampleRate).rounded())])
+    }
+
+    @Test(arguments: [10_000.0, 48_000.0, 8_000.0])
+    func aMarkerAtTheEndOfASentenceKeepsItsTime(sampleRate: Double) async throws {
+        let stream = SpeechSynthesizer(model: modelWithLateMarkers())
+            .streamSynthesis(of: text(["One. ", "Two. "]), options: SynthesisOptions(sampleRate: sampleRate))
+        let pieces = try await TestAudio.collect(stream)
+        let expected = [0, 0.0499, 0.05, 0.0999].map { AVAudioFramePosition(($0 * sampleRate).rounded()) }
+        #expect(pieces.flatMap { $0.wordMarkers ?? [] }.map(\.framePosition) == expected)
+        #expect(pieces.reduce(0) { $0 + $1.samples.frameCount } == Int(0.1 * sampleRate))
+        // Each marker is in the piece that has its frame.
+        for piece in pieces {
+            let range = piece.framePosition ..< piece.framePosition + AVAudioFramePosition(piece.samples.frameCount)
+            #expect((piece.wordMarkers ?? []).allSatisfy { range.contains($0.framePosition) })
+        }
+    }
+
+    @Test func aSentenceWithNoAudioIsAnError() async throws {
+        var model = model()
+        let speech = try #require(model.speech)
+        model.speech = { request in request.text.string.hasPrefix("Two") ? ([], nil) : speech(request) }
+        var iterator = SpeechSynthesizer(model: model).streamSynthesis(of: text(["One. Two. Three."]))
+            .makeAsyncIterator()
+        var frameCount = 0
+        let error = await #expect(throws: SpeechSynthesisError.self) {
+            while let piece = try await iterator.next() { frameCount += piece.samples.frameCount }
+        }
+        #expect(error?.kind == .invalidResult)
+        #expect(frameCount == 500)
+        #expect(model.log.requests.count == 2)
+    }
+
+    @Test func eachSentenceSaysWhetherItHasMarkers() async throws {
+        var model = model()
+        let speech = try #require(model.speech)
+        model.speech = { request in
+            let marked = speech(request)
+            return request.text.string.hasPrefix("Two") ? (marked.pieces, nil) : marked
+        }
+        let pieces = try await TestAudio.collect(
+            SpeechSynthesizer(model: model).streamSynthesis(of: text(["One. Two. Three."]))
+        )
+        // The sentences are 500, 500, and 600 frames, in pieces of 250 frames.
+        #expect(pieces.map { $0.wordMarkers?.count } == [1, 0, nil, nil, 1, 0, 0])
+        #expect(pieces.flatMap { $0.wordMarkers ?? [] }.map(\.textRange) == [0 ..< 5, 10 ..< 16])
+    }
+
     @Test func anErrorOfTheModelEndsTheStream() async throws {
         let model = model()
         let stream = SpeechSynthesizer(model: model)
