@@ -164,6 +164,9 @@ struct FakeModel: SpeechSynthesisModel {
     /// The word markers that an executor reports after each of its calls, or `nil` for a model that gives none.
     /// The element after the last piece's is for the call that returns the end.
     var markers: [[SpeechSynthesisWordMarker]]?
+    /// The number of calls to an executor after which it first says that it has markers.
+    /// Before that, it returns `nil` for them, as an engine does that has not reported a marker yet.
+    var callsWithoutMarkers = 0
     /// The pieces and the markers for one request, for a model whose audio depends on the text.
     var speech:
         (@Sendable (SpeechSynthesisRequest) -> (pieces: [AudioSamples], markers: [[SpeechSynthesisWordMarker]]?))?
@@ -198,6 +201,7 @@ struct FakeModel: SpeechSynthesisModel {
             log: log
         )
         executor.markers = speech.map(\.markers) ?? markers
+        executor.callsWithoutMarkers = callsWithoutMarkers
         return executor
     }
 
@@ -209,11 +213,15 @@ struct FakeModel: SpeechSynthesisModel {
         let log: Log
         let index = Mutex(0)
         nonisolated(unsafe) var markers: [[SpeechSynthesisWordMarker]]?
+        nonisolated(unsafe) var callsWithoutMarkers = 0
+
+        var mayReportWordMarkers: Bool { markers != nil && callsWithoutMarkers > 0 }
 
         func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
             guard let markers else { return nil }
             // The synthesizer calls this method after a call to `next()`, so the index is one more than the call's.
             let call = index.withLock { $0 } - 1
+            guard call >= callsWithoutMarkers else { return nil }
             return markers.indices.contains(call) ? markers[call] : []
         }
 

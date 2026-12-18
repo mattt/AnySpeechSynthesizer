@@ -249,6 +249,8 @@ public protocol SpeechSynthesisExecutor: Sendable {
     ///
     /// An executor that learns only during a run whether its engine reports markers
     /// returns `nil` until the engine has reported the first one, and an array from then on.
+    /// Such an executor returns `true` from ``mayReportWordMarkers``,
+    /// so that the first marker has its piece of audio also when the engine reports it late.
     /// The system model does this, because the system does not report markers for every utterance.
     /// A marker whose range is not in the request's text, or whose time is not finite,
     /// ends the stream with an error of the kind ``SpeechSynthesisError/Kind/invalidResult``.
@@ -258,9 +260,29 @@ public protocol SpeechSynthesisExecutor: Sendable {
     ///
     /// - Returns: The new markers, or `nil` when the engine gives none for this text.
     func takeWordMarkers() -> [SpeechSynthesisWordMarker]?
+
+    /// Whether ``takeWordMarkers()`` can return an array after it has returned `nil`.
+    ///
+    /// The synthesizer reads this property once, before its first call to ``next()``.
+    /// Return `true` for an executor that learns only during a run whether its engine reports markers.
+    /// The synthesizer then keeps each piece of audio until the next call to ``next()`` returns,
+    /// as it does for an executor that has returned an array of markers.
+    /// A first marker that the engine reports one call after the audio of its word is then in the piece
+    /// of that word. With `false`, the synthesizer has returned that piece already, with no markers:
+    /// the marker is in the next piece of the run, or in no piece when the run has no further audio.
+    ///
+    /// A stream of an executor that returns `true` gives each piece one call later.
+    /// An executor that returns an array from its first call to ``takeWordMarkers()``,
+    /// or `nil` from every call, does not need this property.
+    ///
+    /// The default implementation returns `false`.
+    var mayReportWordMarkers: Bool { get }
 }
 
 extension SpeechSynthesisExecutor {
+    /// Returns `false`, for an executor that has markers from its first call or never.
+    public var mayReportWordMarkers: Bool { false }
+
     /// Returns `nil`, for an engine that gives no word markers.
     public func takeWordMarkers() -> [SpeechSynthesisWordMarker]? { nil }
 }

@@ -106,6 +106,10 @@ final class SystemSpeechExecutor: SpeechSynthesisExecutor {
         }
     }
 
+    /// The system reports the first marker before the audio of its word or just after it,
+    /// and for some utterances it reports none.
+    var mayReportWordMarkers: Bool { true }
+
     func takeWordMarkers() -> [SpeechSynthesisWordMarker]? {
         guard let markers = queue.takeMarkers() else { return nil }
         guard let text else { return markers }

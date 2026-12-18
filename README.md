@@ -112,7 +112,8 @@ for marker in audio.wordMarkers ?? [] {
 
 `wordMarkers` stays `nil` until the model reports timing.
 An empty array means no word starts in this piece.
-To catch late markers, streams with timing hold each piece until the next arrives.
+To catch late markers, streams that have timing, or can still get it,
+hold each piece until the next arrives.
 
 `framePosition` counts output frames from the utterance's start
 at any `sampleRate`.
@@ -730,6 +731,8 @@ When synthesis stops, it releases the executor.
 Free resources in the executor's deinitializer.
 
 For word timing, implement `takeWordMarkers()`.
+If it returns `nil` until your engine reports its first marker,
+also return `true` from `mayReportWordMarkers`.
 The synthesizer converts seconds from the start of your audio to output frames.
 
 This model generates a one-second tone for any text.

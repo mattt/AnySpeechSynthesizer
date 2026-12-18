@@ -892,26 +892,33 @@ struct SystemSpeechQueueTests {
         #expect(pieces.allSatisfy { $0.wordMarkers == nil })
     }
 
-    @Test func aSpeechHasMarkersFromTheSystemsFirstReportOn() async throws {
-        let executor = SystemSpeechExecutor(utterance: nil)
-        var iterator = SpeechSynthesizer(model: ExecutorModel(executor: executor))
-            .streamSynthesis(of: "One two.").makeAsyncIterator()
-        executor.queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 100), sampleRate: 10_000))
-        // No marker has arrived, so the first piece does not wait and has none.
-        let first = try #require(try await iterator.next())
-        #expect(first.wordMarkers == nil)
-        executor.queue.append([
+    @Test func aSpeechHasTheFirstMarkerThatTheSystemReportsAfterItsAudio() async throws {
+        func marker(_ location: Int, bytes: Int) -> AVSpeechSynthesisMarker {
             AVSpeechSynthesisMarker(
                 markerType: .word,
-                forTextRange: NSRange(location: 4, length: 3),
-                atByteSampleOffset: 600
+                forTextRange: NSRange(location: location, length: 3),
+                atByteSampleOffset: bytes
             )
-        ])
+        }
+        let executor = SystemSpeechExecutor(utterance: nil)
+        #expect(executor.mayReportWordMarkers)
+        let stream = SpeechSynthesizer(model: ExecutorModel(executor: executor)).streamSynthesis(of: "One two.")
+        executor.queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 100), sampleRate: 10_000))
+        let reader = Task { try await TestAudio.collect(stream) }
+        // The system can report the first marker just after the audio of its word.
+        // So the synthesizer keeps the first piece until the executor's next call returns.
+        try await TestAudio.wait { executor.queue.waiterCount == 1 }
+        executor.queue.append([marker(0, bytes: 0), marker(4, bytes: 600)])
         executor.queue.append(try TestAudio.buffer([Float](repeating: 0.1, count: 100), sampleRate: 10_000))
         executor.queue.close(with: .finished)
-        let second = try #require(try await iterator.next())
-        #expect(second.wordMarkers == [SynthesizedAudio.WordMarker(textRange: 4 ..< 7, framePosition: 150)])
-        #expect(try await iterator.next() == nil)
+        let pieces = try await TestAudio.result(of: reader).get()
+        #expect(pieces.map(\.samples.frameCount) == [100, 100])
+        #expect(
+            pieces.map(\.wordMarkers) == [
+                [SynthesizedAudio.WordMarker(textRange: 0 ..< 3, framePosition: 0)],
+                [SynthesizedAudio.WordMarker(textRange: 4 ..< 7, framePosition: 150)],
+            ]
+        )
     }
 
     @Test func theQueueCountsAMarkersOffsetFromTheStartOfItsPart() async throws {

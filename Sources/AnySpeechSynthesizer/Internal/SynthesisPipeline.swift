@@ -109,10 +109,12 @@ struct SynthesisPipeline {
     private var textLength = 0
     /// Whether an executor has given word markers.
     private var givesMarkers = false
+    /// Whether the current executor can give its first word markers later.
+    private var mayGiveMarkers = false
     /// The markers that are not in a returned piece yet, with their times in the whole speech.
     private var markers: [SpeechSynthesisWordMarker] = []
     /// The newest piece, which waits for the markers that an engine reports after the audio.
-    /// A run without markers holds no piece.
+    /// A run without markers, of an executor that cannot give them later, holds no piece.
     private var held: SynthesizedAudio?
     /// Whether the current executor has ended, and the pieces of its audio are still to return.
     private var runIsEnding = false
@@ -240,6 +242,7 @@ struct SynthesisPipeline {
                     runIsEnding = false
                     // The next executor says for itself whether it gives markers.
                     givesMarkers = false
+                    mayGiveMarkers = false
                     markers = []
                     if let runError { throw runError }
                     continue
@@ -270,6 +273,7 @@ struct SynthesisPipeline {
                     } else {
                         self.executor = try await model.makeExecutor(for: request)
                     }
+                    mayGiveMarkers = self.executor?.mayReportWordMarkers ?? false
                     continue
                 }
                 let samples: AudioSamples?
@@ -347,12 +351,12 @@ struct SynthesisPipeline {
 
     /// Wraps samples in the output's format at the stream's position, and returns the piece that is ready.
     ///
-    /// A run with markers returns the piece before this one,
+    /// A run with markers, or of an executor that can give markers later, returns the piece before this one,
     /// because the engine can report a marker just after the audio of its word.
     private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio? {
         let audio = SynthesizedAudio(samples: samples, framePosition: position)
         position += AVAudioFramePosition(samples.frameCount)
-        guard givesMarkers else { return audio }
+        guard givesMarkers || mayGiveMarkers else { return audio }
         defer { held = audio }
         return held.map { release($0, isLast: false) }
     }
@@ -364,6 +368,8 @@ struct SynthesisPipeline {
     /// A marker after the last frame of the last piece gets that frame,
     /// so every marker is in the audio that the stream has returned.
     private mutating func release(_ audio: SynthesizedAudio, isLast: Bool) -> SynthesizedAudio {
+        // A piece that waited for markers that did not come has none.
+        guard givesMarkers else { return audio }
         let end = audio.framePosition + AVAudioFramePosition(audio.samples.frameCount)
         let rate = audio.samples.sampleRate
         var taken: [SynthesizedAudio.WordMarker] = []

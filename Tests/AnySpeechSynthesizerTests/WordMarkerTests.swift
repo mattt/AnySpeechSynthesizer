@@ -122,6 +122,34 @@ struct WordMarkerTests {
         )
     }
 
+    /// An engine can report its first marker after the audio of the word,
+    /// when the executor has said until then that it has no markers.
+    @Test(arguments: [1, 2, 3])
+    func theFirstMarkerThatTheModelReportsLateIsNotLost(pieceCount: Int) async throws {
+        var model = FakeModel(pieceCount: pieceCount, pieceLength: 1_000, sampleRate: 24_000)
+        // The executor returns `nil` for the markers after its first call, and the first word after its second,
+        // which is the call that returns the end when the model has one piece.
+        model.markers = [[], [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0)]]
+        model.callsWithoutMarkers = 1
+        let synthesizer = SpeechSynthesizer(model: model)
+        let pieces = try await TestAudio.collect(synthesizer.streamSynthesis(of: "One two."))
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
+        let expected: [[Marker]] = [[Marker(textRange: 0 ..< 3, framePosition: 0)]]
+        #expect(pieces.map(\.wordMarkers) == expected + [[Marker]](repeating: [], count: pieceCount - 1))
+        #expect(try await synthesizer.synthesize("One two.").wordMarkers == expected[0])
+    }
+
+    /// An executor that can report markers later, and reports none, gives the audio with no markers.
+    @Test func anExecutorThatReportsNoMarkerAfterAllGivesNone() async throws {
+        var model = FakeModel()
+        model.markers = []
+        model.callsWithoutMarkers = 10
+        let pieces = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: "One two."))
+        #expect(pieces.map(\.framePosition) == [0, 1_000, 2_000])
+        #expect(pieces.flatMap { $0.samples.channels[0] } == model.samples)
+        #expect(pieces.allSatisfy { $0.wordMarkers == nil })
+    }
+
     @Test func aMarkerAfterTheEndOfTheAudioGetsTheLastFrame() async throws {
         var model = FakeModel(pieceCount: 2, pieceLength: 1_000, sampleRate: 24_000)
         model.markers = [
