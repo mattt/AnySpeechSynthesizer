@@ -48,6 +48,7 @@
     /// The model reads the text as it is written, so write numbers and abbreviations as words.
     /// It makes more mistakes in a long text, so the model speaks a text in runs of up to three sentences,
     /// as Cloudy's model card asks, and of no more than 300 characters.
+    /// A run can be longer to keep a pause tag or a control token whole.
     /// A longer sentence has the same cuts as in a text that arrives in pieces.
     /// Each run is new, with the same seed. Intonation does not carry from one run to the next.
     /// For a text that arrives in pieces, a run starts when one or more sentences are ready,
@@ -97,7 +98,7 @@
     /// as `generate` does in Cloudy's code.
     /// The score prefers a clear voice that is near the stored voice and has a usual length.
     /// The model returns the audio of such a run as one piece, when the run is complete.
-    /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time and memory,
+    /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time,
     /// and ``CustomSynthesisOptions/mastersLoudness`` to `false` for the chosen take without the mastering.
     ///
     /// A stream or playback has one take, and the model cannot master it,
@@ -113,7 +114,7 @@
     /// The limit is for the model's samples at 48 kHz: the synthesizer applies the volume
     /// and converts to another sample rate after the limiter, and a conversion can give peaks a little over the limit.
     /// With them, those streams were from -25.6 to -14.2 LUFS, with a median of -16.4.
-    /// The gain makes runs more alike, but not equal as the mastering does for files:
+    /// The gain makes runs more alike, but not equal, and not as alike as the mastering of files makes them:
     /// it is slow, so that a listener does not hear the level move, and a short run ends before the gain arrives.
     /// Cloudy's `stream` has no such gain, and an earlier version of this model had none.
     /// With ``CustomSynthesisOptions/mastersLoudness`` set to `false`,
@@ -121,15 +122,17 @@
     ///
     /// ## What this version does not do
     ///
-    /// Cloudy's `generate` also encodes the mastered audio with Opus and decodes it again; this version does not.
+    /// When the `ffmpeg` program is installed, Cloudy's `generate` also encodes the mastered audio with Opus
+    /// and decodes it again; this version does not.
     /// It also does not expand numbers, and it does not run on iOS.
     ///
     /// ## Memory
     ///
     /// The weights use about 2.3 GB of memory.
     /// Runs share the loaded weights, and the model admits one request at a time.
-    /// A request keeps its turn from its first piece until it has returned its last piece or is released.
-    /// The model makes a piece only when it is read, so a stream that an app holds and does not read
+    /// A request takes its turn when the synthesizer asks for its first piece, and it keeps the turn
+    /// until the model reports no more pieces, throws an error, or is released.
+    /// The model makes a piece only when it is read, so a stream iterator that an app holds and does not read
     /// keeps the other requests waiting.
     /// The weights stay loaded for 30 seconds after the last request is released,
     /// which can be later than the end of its audio,
@@ -284,7 +287,7 @@
             /// The number of takes of each run for a file or one value, from 1 through 4.
             ///
             /// The model makes the takes in one batch, each from other noise, and keeps the one that scores best.
-            /// More takes take more time and memory.
+            /// More takes take more time.
             /// The default of `nil` is 4, the number of Cloudy's `generate`.
             /// A stream or playback has one take, and it ignores this value.
             /// A value outside the range is an error of the kind

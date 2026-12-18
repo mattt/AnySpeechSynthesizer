@@ -279,6 +279,7 @@ public struct SpeechSynthesizer: Sendable {
     /// The sentences do not depend on where the elements end.
     ///
     /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
+    /// A run can be longer to keep a pause tag or a control token whole.
     /// A run starts when one or more sentences are ready. It has the sentences that are ready then
     /// and follow each other in the text: it does not wait for further text to fill the run.
     /// The last sentence so far is not ready, so it does wait for the next letter or the end of the text.

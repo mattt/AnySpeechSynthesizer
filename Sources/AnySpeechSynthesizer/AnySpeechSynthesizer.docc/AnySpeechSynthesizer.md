@@ -1,12 +1,12 @@
 # ``AnySpeechSynthesizer``
 
-Turn text into speech with your choice of engine.
+Turn text into speech.
 
 ## Overview
 
 Create a ``SpeechSynthesizer`` with a ``SpeechSynthesisModel``.
-The default ``SystemSpeechSynthesisModel`` uses Apple's `AVSpeechSynthesizer`
-without a download.
+The default ``SystemSpeechSynthesisModel`` uses Apple's built-in
+`AVSpeechSynthesizer` without a download.
 
 ```swift
 let synthesizer = SpeechSynthesizer()
@@ -18,34 +18,31 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 - ``SpeechSynthesizer/synthesize(_:voice:options:)-(SpeechText,_,_)``
   returns one value.
 - ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(SpeechText,_,_)``
-  streams audio during synthesis.
+  streams audio.
 - ``SpeechSynthesizer/speak(_:voice:options:)-(SpeechText,_,_)`` plays audio.
 
-Pass a `String` for plain text or ``SpeechText`` for markup such as SSML.
+Use `String` for plain text or ``SpeechText`` for markup like SSML.
 
-``SynthesizedAudio`` stores each model's Float32 samples in arrays.
+``SynthesizedAudio`` stores Float32 samples in arrays.
 ``SynthesizedAudio/makeBuffer()`` returns an `AVAudioPCMBuffer`
 for `AVAudioEngine` or `AVAudioFile`.
 Sample rate and channel count stay constant per utterance.
-``SynthesisOptions/sampleRate`` overrides the model's sample rate.
+``SynthesisOptions/sampleRate`` overrides the model's default.
 
 ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(Text,_,_)`` and
-``SpeechSynthesizer/speak(_:voice:options:)-(Text,_,_)`` accept text in pieces,
-such as the output of a language model, and speak each sentence when it is complete.
+``SpeechSynthesizer/speak(_:voice:options:)-(Text,_,_)``
+speak incoming text, including language model output, as sentences finish.
 
-When a model reports word timing, ``SynthesizedAudio/wordMarkers`` gives each word's range in the text
-and the frame where the word starts.
-The value is `nil` for a model that reports none.
+``SynthesizedAudio/wordMarkers`` gives each word's text range and start frame,
+or `nil` without timing.
 
-List voices with ``SpeechSynthesizer/voices()``.
-Models share the same ``SpeechSynthesizer/Voice`` properties
-and select voices by identifier.
-Filter by language with ``SpeechSynthesizer/Voice/supports(_:)``.
+``SpeechSynthesizer/voices()`` lists ``SpeechSynthesizer/Voice`` values.
+Filter by language with ``SpeechSynthesizer/Voice/supports(_:)``
+and select by identifier.
 
 With ``SynthesisOptions``, the synthesizer applies volume and sample rate.
-Each model handles rate and pitch.
-Models ignore options that they can't apply.
-Unsupported markup and values out of range throw errors.
+Models handle rate and pitch and ignore unsupported options.
+Unsupported markup and out-of-range values throw errors.
 
 Install assets with the ``AssetInstallationRequest``
 from ``SpeechSynthesizer/assetInstallationRequest()``.
@@ -53,15 +50,13 @@ Synthesis never downloads files.
 
 ### Engines
 
-The system model is always included.
-With the `MLX` package trait, `CaramelSpeechSynthesisModel` runs Caramel-2 on a Mac with Apple silicon,
-after an app installs its files (2.4 GB).
-It speaks a text in runs of up to three sentences.
-A stream or playback gets one take of each run as the model makes it, with a gain that follows its loudness slowly.
-A file gets the best of four takes of each run, with its loudness mastered, as in Caramel-2's own code.
-The model protocol also supports hosted services.
-The synthesizer pulls audio from a ``SpeechSynthesisExecutor``,
-so the executor can generate just what you request.
+The `MLX` trait adds `CaramelSpeechSynthesisModel` for Macs with Apple silicon.
+Caramel-2 (2.4 GB) speaks up to three sentences per run.
+Streams and playback use one take with gradual gain adjustments.
+Files use the best of four takes with Caramel-2's loudness mastering.
+
+Custom models, including hosted services,
+supply audio on demand through a ``SpeechSynthesisExecutor``.
 
 ## Topics
 
