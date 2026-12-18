@@ -115,6 +115,19 @@
             )
         }
 
+        /// A text with no letter and no digit has no run, so the plan refuses it as a text in pieces is refused,
+        /// before the model looks for its files.
+        @Test(arguments: ["!", "\u{1F600}", "... ?!", "<>"])
+        func planRefusesATextWithNothingToSpeak(text: String) async throws {
+            for delivery in [SpeechSynthesisRequest.Delivery.incremental, .whole] {
+                await expectError(.invalidText) { _ = try plan(SpeechText(text), delivery: delivery) }
+                await expectError(.invalidText) { _ = try plan(.caramel(text), delivery: delivery) }
+            }
+            await expectError(.invalidText) {
+                _ = try await model.makeExecutor(for: SpeechSynthesisRequest(text: SpeechText(text)))
+            }
+        }
+
         /// A file or one value has four takes of each run by default, and a stream has one.
         @Test func planMastersOnlyAWholeDeliveryUnlessTheOptionIsOff() throws {
             func plan(_ delivery: SpeechSynthesisRequest.Delivery, masters: Bool? = nil) throws -> CaramelPlan {

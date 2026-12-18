@@ -447,6 +447,8 @@
         ///
         /// The method checks the request as the synthesizer does,
         /// so a direct call gets the same errors for an empty text, unsupported markup, and options out of range.
+        /// A text with no letter and no digit, such as "!", is an error of the kind
+        /// ``SpeechSynthesisError/Kind/invalidText``, as it is for a text that arrives in pieces.
         /// It loads the weights unless they are loaded, which takes a second or two, and it never downloads.
         ///
         /// - Throws: A ``SpeechSynthesisError`` of the kind
@@ -607,6 +609,11 @@
 
             readsPauseTags = request.text.markup == .caramel
             segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
+            // The check of the request passes a text with a character that is not whitespace.
+            // A text with no letter and no digit has no run, and the model would return no audio for it.
+            guard !segments.isEmpty else {
+                throw SpeechSynthesisError.invalidText("The text has no letter and no digit to speak.")
+            }
         }
 
         /// The most sentences of one run.
