@@ -204,4 +204,12 @@ struct WordMarkerTests {
         #expect(Marker(textRange: 8 ..< 12, framePosition: 0).range(in: text) == nil)
         #expect(Marker(textRange: 20 ..< 21, framePosition: 0).range(in: text) == nil)
     }
+
+    @Test(arguments: [-1 ..< 0, -2 ..< 3, Int.min ..< 0, Int.min ..< Int.max, Int.min ..< Int.min + 1])
+    func aMarkerWithANegativeOffsetHasNoRangeAndDoesNotCrash(textRange: Range<Int>) {
+        // Anyone can make a marker, so its range can have any values.
+        let marker = Marker(textRange: textRange, framePosition: 0)
+        #expect(marker.range(in: "a") == nil)
+        #expect(marker.range(in: "") == nil)
+    }
 }

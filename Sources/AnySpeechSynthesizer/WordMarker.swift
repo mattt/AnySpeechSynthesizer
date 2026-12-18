@@ -45,10 +45,13 @@ extension SynthesizedAudio {
         /// Returns the range of the word in a string with the same content as the text.
         ///
         /// - Parameter text: The text that was spoken.
-        /// - Returns: The range, or `nil` when the string is too short for the marker
+        /// - Returns: The range, or `nil` when the string is too short for the marker,
+        ///   the marker's range starts before the text,
         ///   or the range does not start and end between characters of the string.
         public func range(in text: String) -> Range<String.Index>? {
             let utf16 = text.utf16
+            // A limit stops a step forward only, and the count of a range from a negative bound can overflow.
+            guard textRange.lowerBound >= 0 else { return nil }
             guard
                 let start = utf16.index(utf16.startIndex, offsetBy: textRange.lowerBound, limitedBy: utf16.endIndex),
                 let end = utf16.index(start, offsetBy: textRange.count, limitedBy: utf16.endIndex),
