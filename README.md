@@ -465,6 +465,7 @@ It makes more mistakes in long text,
 so the model speaks a text in runs of up to three sentences
 and no more than 300 characters,
 as Cloudy's model card asks.
+A run can be longer to keep a pause tag or a control token whole.
 
 When you [speak text as it arrives](#speak-text-as-it-arrives),
 each run takes consecutive sentences ready at its start, within those limits.
@@ -513,10 +514,11 @@ Streams and playback return pairs of patches, with a possible final single patch
 Cancellation takes effect after the current patch.
 
 Caramel-2 handles one request at a time.
-A request keeps its turn from its first piece
-until it returns its last piece or is released.
+A request takes its turn when the synthesizer asks for its first piece.
+It keeps the turn until the model reports no more pieces,
+throws an error, or is released.
 The model makes a piece only when the synthesizer reads it,
-so a stream that the app stops reading, and still holds,
+so a stream iterator that the app stops reading, and still holds,
 keeps the other requests waiting.
 
 For files and single values, the model batches four takes per run
@@ -524,8 +526,8 @@ with different noise, as Cloudy's `generate` does.
 It scores clarity, similarity to the stored voice, and duration,
 favoring typical lengths.
 It masters the best take to about -16 LUFS with a -1.35 dB peak limit.
-Cloudy's `generate` encodes the mastered audio with Opus and decodes it again;
-this version doesn't.
+When `ffmpeg` is installed, Cloudy's `generate` encodes the mastered audio
+with Opus and decodes it again; this version doesn't.
 
 ```swift
 var options = SynthesisOptions()
@@ -534,7 +536,8 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 ```
 
 `takes` ranges from 1 through 4.
-Fewer takes use less time and memory; one take is still mastered.
+Fewer takes use less time; one take is still mastered.
+In the measurements below, one take didn't lower the peak memory.
 
 #### Loudness
 
@@ -589,8 +592,9 @@ by a median of 2.0 dB and at most 7.4 dB.
 The same audio had median levels of -16.9 dBFS RMS after file mastering
 and -17.0 dBFS RMS with automatic gain.
 
-The gain makes runs more alike, but not equal:
-only the mastering of a file does that.
+The gain makes runs more alike, but not equal.
+File mastering comes closer:
+it aims each run at -16 LUFS, with at most 24 dB of gain.
 To avoid audible changes, gain adjusts slowly.
 Short, quiet runs can end before reaching the target.
 
@@ -680,7 +684,8 @@ Swift kept the second take and Python the first.
 Both kept the fourth for the other text.
 
 The scoring and the mastering are in float64 on the CPU,
-so from the same input they give Python's values.
+so from the same input they differ from Python's values
+only by the small amounts in the table.
 Without model files, `CaramelSignalTests` compares filters, loudness,
 scoring, and mastering with SciPy 1.15.3, NumPy 2.2.6, and pyloudnorm 0.2.0.
 Stream tests set `mastersLoudness` to `false` to match Python's `stream`.
@@ -693,8 +698,8 @@ and 2.1 to 4.9% for Cloudy's `stream`.
 Most errors matched, including "quit" for "quick".
 On 2026-12-17, Swift scored 2.1 to 6.2% for streams,
 1.4 to 5.6% for one-take files, and 2.8 to 3.5% for four-take files.
-These rates are 2 to 9 wrong words of 144,
-so the differences between them are within chance.
+These rates are 2 to 9 wrong words of 144.
+No test checked whether the differences between them are more than chance.
 
 #### License
 
