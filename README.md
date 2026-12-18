@@ -802,8 +802,9 @@ and provide credits in `attribution`.
   Tests use only MLX Swift 0.33.1.
 - `speak` tests use controlled output.
   Device changes on the default output are untested.
-- Tests check format, duration, and silence.
-  Nobody has checked sound quality by ear.
+- Tests check format, duration, and silence, not sound quality.
+  The owner has listened to file and stream samples of both engines,
+  on one Mac (2026-12-17 and 2026-12-18).
 
 A model for hosted services is planned.
 
