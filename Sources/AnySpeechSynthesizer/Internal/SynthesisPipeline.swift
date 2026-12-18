@@ -431,7 +431,7 @@ extension SpeechSynthesisRequest {
     /// - the text has a character that is not whitespace;
     /// - ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch`` are finite and greater than 0;
     /// - ``SynthesisOptions/volume`` is from 0 through 1;
-    /// - ``SynthesisOptions/sampleRate`` is finite and at least 1.
+    /// - ``SynthesisOptions/sampleRate`` is from 1 through 16,777,216 Hz.
     ///
     /// A rate or a pitch that the model does not apply passes the check: the model ignores it.
     /// A model can also refuse a request that passes, such as one with a voice that it does not have.

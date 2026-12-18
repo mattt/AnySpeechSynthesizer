@@ -456,7 +456,7 @@ try await synthesizer.speak("I can't believe you remembered.", options: options)
 
 `Tone(named:)` accepts the same names as `--tone` and otherwise returns `nil`.
 
-On the same Mac, identical text, runs, voice, tone, noise `seed`,
+On the same Mac, identical text, markup, runs, voice, tone, noise `seed`,
 sampling `steps`, and take count give the same speech.
 The best of four takes isn't always the first.
 For streaming input, timing can change the runs.
