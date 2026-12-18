@@ -89,7 +89,7 @@ struct ModelOptions: ParsableArguments {
             help: ArgumentHelp(
                 """
                 Give the audio of the caramel model at the vocoder's own level: a file without \
-                the loudness mastering, and playback without its fixed gain of 9 dB.
+                the loudness mastering, and playback without its automatic gain and limiter.
                 """
             )
         )

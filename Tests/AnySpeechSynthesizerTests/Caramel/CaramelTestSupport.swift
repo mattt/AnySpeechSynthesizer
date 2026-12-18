@@ -71,7 +71,12 @@
         /// The vocoder decodes each run in one call, and not in pieces with a state as the executor does.
         /// So the samples show whether the executor returns its pieces whole and in order.
         func directSamples(of plan: CaramelPlan) throws -> [Float] {
-            var samples: [Float] = []
+            Array(try directRuns(of: plan).joined())
+        }
+
+        /// The samples of each of a plan's runs, as ``directSamples(of:)`` makes them.
+        func directRuns(of plan: CaramelPlan) throws -> [[Float]] {
+            var samples: [[Float]] = []
             for segment in plan.segments {
                 let tokens = try tokens(for: segment, tone: plan.tone, readsPauseTags: plan.readsPauseTags)
                 var generation = try makeGeneration(
@@ -83,7 +88,7 @@
                 var patches: [MLXArray] = []
                 while let patch = nextPatch(of: &generation) { patches.append(patch) }
                 var none: CaramelVocoder.StreamState?
-                samples += vocoder.decode(concatenated(patches, axis: 1), state: &none)
+                samples.append(vocoder.decode(concatenated(patches, axis: 1), state: &none))
             }
             return samples
         }

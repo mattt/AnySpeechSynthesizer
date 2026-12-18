@@ -99,12 +99,16 @@
     ///
     /// A stream or playback has one take, and the model cannot master it,
     /// because the mastering measures the loudness of the whole run.
-    /// The vocoder's own level is low: in 72 measured streams, the median loudness was -24.4 LUFS.
-    /// So the model gives every sample of a stream a fixed gain of 9 dB and limits the peaks to -1.35 dB.
-    /// The limiter reads no sample ahead, so the first audio is not later.
-    /// With the gain, the median loudness of those streams was -16.3 LUFS.
-    /// The gain does not make streams equal, as the mastering does for files:
-    /// the model speaks some runs more quietly than others, and those streams were from -28.9 to -12.8 LUFS.
+    /// The vocoder's own level is low, and it differs from run to run:
+    /// 72 measured streams of one run each were from -37.6 to -19.0 LUFS, with a median of -23.9.
+    /// So the model gives a stream a gain and limits the peaks to -1.35 dB.
+    /// Each run starts with a gain of 9 dB. The model then measures the loudness of the run so far
+    /// and moves the gain toward the loudness of a mastered file, by 3 dB in a second at most,
+    /// and within 3 to 21 dB. A pause does not move the gain.
+    /// Neither the gain nor the limiter reads a sample ahead, so the first audio is not later.
+    /// With them, those streams were from -25.6 to -14.2 LUFS, with a median of -16.4.
+    /// The gain makes runs more alike, but not equal as the mastering does for files:
+    /// it is slow, so that a listener does not hear the level move, and a short run ends before the gain arrives.
     /// Cloudy's `stream` has no such gain.
     /// With ``CustomSynthesisOptions/mastersLoudness`` set to `false`,
     /// a stream or playback also has the vocoder's own level.
@@ -283,7 +287,8 @@
             /// For a file or one value, the mastering filters the chosen take of each run,
             /// brings it to about -16 LUFS, and limits its peaks to -1.35 dB, as Cloudy's `generate` does.
             /// For a stream or playback, which cannot wait for the whole run,
-            /// the model gives every sample a fixed gain of 9 dB and limits the peaks to -1.35 dB.
+            /// the model gives each run a gain that starts at 9 dB and follows the loudness of the run slowly,
+            /// and it limits the peaks to -1.35 dB.
             /// With `false`, the audio has the vocoder's own level in each case:
             /// a file has the chosen take as it is, and a stream has no gain and no limiter.
             /// Use `false` when your app has its own loudness processing.
@@ -298,7 +303,7 @@
             ///   - steps: The number of sampling steps for each patch of audio.
             ///   - takes: The number of takes of each run for a file or one value.
             ///   - mastersLoudness: Whether the model masters the loudness of a file or one value,
-            ///     and gives a stream or playback its fixed gain.
+            ///     and gives a stream or playback its gain and limiter.
             public init(
                 tone: Tone? = nil,
                 seed: UInt64? = nil,
@@ -510,7 +515,7 @@
         var isWhole: Bool
         /// Whether the loudness of each whole run is mastered. A run in pieces is never mastered.
         var mastersLoudness: Bool
-        /// Whether a run in pieces gets the fixed gain and the limiter of ``CaramelStreamLevel``.
+        /// Whether a run in pieces gets the gain and the limiter of ``CaramelStreamLevel``.
         /// A whole run never gets them. The option that turns the mastering off also turns the gain off.
         var appliesStreamGain: Bool
 
