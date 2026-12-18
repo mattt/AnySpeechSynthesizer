@@ -510,6 +510,11 @@ It does not keep empty elements, and after 8 of them in a row it reads again onl
 With `SpeechText.caramel`, the tags `<p:200>`, `<p:500>`, and `<p:900>`
 request a short, medium, or long pause.
 The model treats a tag as a hint, not as a length in milliseconds.
+The length of a pause also changes with the seed.
+On 2026-12-18, "I did. <p:900> I still can't believe it." with `caramel-2-female` and one take
+gave a longest gap of 50 to 1,070 ms over the seeds 1 through 6,
+and the same text without the tag gave a longest gap of 60 to 340 ms.
+If you need a longer pause, try another seed.
 
 ```swift
 try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))

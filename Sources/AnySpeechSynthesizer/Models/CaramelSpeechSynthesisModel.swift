@@ -62,6 +62,9 @@
     /// With the markup ``SpeechText/Markup/caramel``,
     /// the tags `<p:200>`, `<p:500>`, and `<p:900>` ask for a short, a medium, or a long pause.
     /// The model treats a tag as a hint, and the length of the pause varies.
+    /// The length changes with ``CustomSynthesisOptions/seed``:
+    /// with one take, a `<p:900>` tag gave a longest gap of 50 to 1,070 ms over the seeds 1 through 6.
+    /// If you need a longer pause, try another seed.
     /// In plain text, the model does not read these characters as tags.
     ///
     /// ## Control tokens
@@ -495,6 +498,7 @@
         ///
         /// A tag asks ``CaramelSpeechSynthesisModel`` for a short, a medium, or a long pause.
         /// The model treats a tag as a hint: the number is not a length in milliseconds that the model keeps.
+        /// The length of a pause also changes with the seed, so try another seed for a longer pause.
         /// Other characters are text to speak.
         public static let caramel = SpeechText.Markup(rawValue: "caramel")
     }
