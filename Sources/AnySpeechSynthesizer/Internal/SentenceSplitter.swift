@@ -21,7 +21,7 @@ import Foundation
 /// The same limit is for a sentence that is complete.
 /// Characters can have any number of code units, so the splitter also cuts at ``maximumUnitCount``
 /// UTF-16 code units, between two characters, or inside a character that alone is longer.
-/// After each call, the splitter keeps no more than these limits, and the code units of ``wholeStrings``.
+/// After each call, the splitter keeps no more than these limits, and the code units of one of its whole strings.
 ///
 /// The segments are in the order of the text.
 /// The splitter does not return a segment with no letter and no digit,
@@ -60,7 +60,9 @@ struct SentenceSplitter {
     ///
     /// - Parameter wholeStrings: Strings that a cut at the limit does not divide,
     ///   such as the control tokens of a model. A cut that would be inside one is after it,
-    ///   so that segment is longer than the limit. The strings have no whitespace,
+    ///   so that segment is longer than the limit. Such a cut waits for more text only while the text
+    ///   that has arrived ends with the start of one of the strings, from a place before the limit.
+    ///   The strings have no whitespace,
     ///   and no two of them can overlap in a text.
     init(wholeStrings: [String] = []) {
         self.wholeStrings = wholeStrings.map { Array($0.utf16) }.filter { $0.count > 1 }
@@ -104,12 +106,11 @@ struct SentenceSplitter {
             var end = window.endIndex
             if let space = window.lastIndex(where: \.isWhitespace), space > window.startIndex {
                 end = window.index(after: space)
-            } else if let longest = wholeStrings.map(\.count).max() {
-                // A string that starts before the cut can end after it. Wait for the text that shows whether one does.
-                let hasFollowingText =
-                    text.utf16.index(end, offsetBy: longest - 1, limitedBy: text.endIndex) != nil
-                guard hasFollowingText || isEnded else { break }
-                end = endOfWholeString(around: end, in: text)
+            } else if !wholeStrings.isEmpty {
+                // A string that starts before the cut can end after it.
+                // Wait only while the text that has arrived can still become such a string.
+                guard let place = cut(at: end, in: text, isEnded: isEnded) else { break }
+                end = place
             }
             take(String(text[..<end]), into: &segments)
             start = end
@@ -169,17 +170,26 @@ struct SentenceSplitter {
         return place < text.endIndex || isFinal ? place : nil
     }
 
-    /// Returns the end of the whole string that a place is inside, or the place.
-    private func endOfWholeString(around place: String.Index, in text: Substring) -> String.Index {
-        let offset = text.utf16.distance(from: text.startIndex, to: place)
+    /// Returns the place of a cut at the limit: the end of the whole string that the limit is inside, or the limit.
+    ///
+    /// - Returns: `nil` while the text has not ended and the text before its end, from a place before the limit,
+    ///   is the start of a whole string. Text that cannot become a whole string across the limit does not wait.
+    private func cut(at limit: String.Index, in text: Substring, isEnded: Bool) -> String.Index? {
+        let offset = text.utf16.distance(from: text.startIndex, to: limit)
         let longest = wholeStrings.map(\.count).max() ?? 0
         let units = Array(text.utf16.prefix(offset + longest))
+        var canBecomeWhole = false
         for string in wholeStrings {
-            for start in max(0, offset - string.count + 1) ..< offset where units[start...].starts(with: string) {
-                return text.utf16.index(text.startIndex, offsetBy: start + string.count)
+            for start in max(0, offset - string.count + 1) ..< offset {
+                let arrived = units[start...].prefix(string.count)
+                guard string.starts(with: arrived) else { continue }
+                if arrived.count == string.count {
+                    return text.utf16.index(text.startIndex, offsetBy: start + string.count)
+                }
+                canBecomeWhole = true
             }
         }
-        return place
+        return canBecomeWhole && !isEnded ? nil : limit
     }
 
     /// Counts a segment's length, and keeps the segment when it has a letter or a digit to speak.

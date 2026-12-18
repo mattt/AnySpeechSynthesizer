@@ -309,6 +309,24 @@ private struct StubbornText: AsyncSequence, Sendable {
         #expect(segments(of: [String(repeating: "a", count: 299) + "<s"]).map(\.text.count) == [300, 1])
     }
 
+    @Test func aCutAtTheLimitWaitsOnlyForTextThatCanCompleteAWholeString() {
+        let tokens = ["<s>", "<|im_end|>", "<|execute_start|>"]
+        // No token can be across the cut, so the cut does not wait for more text.
+        var digits = SentenceSplitter(wholeStrings: tokens)
+        #expect(digits.add(String(repeating: "1", count: 301)).map(\.text.count) == [300])
+        var bracket = SentenceSplitter(wholeStrings: tokens)
+        #expect(bracket.add(String(repeating: "a", count: 298) + "<x>").map(\.text.count) == [300])
+
+        // The start of a token before the cut waits for the text that completes the token or does not.
+        var splitter = SentenceSplitter(wholeStrings: tokens)
+        #expect(splitter.add(String(repeating: "a", count: 299) + "<|e").isEmpty)
+        #expect(splitter.add("xecute_star").isEmpty)
+        #expect(splitter.add("t|>").map(\.text.count) == [299 + 17])
+        var other = SentenceSplitter(wholeStrings: tokens)
+        #expect(other.add(String(repeating: "a", count: 299) + "<|e").isEmpty)
+        #expect(other.add("n").map(\.text.count) == [300])
+    }
+
     @Test func whitespaceIsNotASegment() {
         #expect(segments(of: ["  ", "\n", " "]).isEmpty)
         #expect(segments(of: []).isEmpty)
@@ -918,6 +936,23 @@ struct TextPiecesTests {
         let plain = model(markers: false)
         _ = try await TestAudio.collect(SpeechSynthesizer(model: plain).streamSynthesis(of: self.text([text])))
         #expect(plain.log.requests.map(\.text.string.count) == [300, 41])
+    }
+
+    /// A model with whole strings gets a cut at the limit at once when no such string can be across the cut.
+    @Test func aCutAtTheLimitDoesNotWaitForTextOfAModelWithWholeStrings() async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let model = TokenModel(base: model(markers: false))
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text)
+        continuation.yield(String(repeating: "1", count: 301))
+
+        // The text stays open, and the audio of the first 300 digits arrives.
+        let first = Task<Int, any Error> {
+            for try await piece in stream { return piece.samples.frameCount }
+            return 0
+        }
+        #expect(try await TestAudio.result(of: first).get() > 0)
+        #expect(model.base.log.requests.map(\.text.string.count) == [300])
+        continuation.finish()
     }
 
     @Test func aSentenceWithNoWordIsSkippedAndTheMarkersAfterItKeepTheirPlaces() async throws {

@@ -474,6 +474,8 @@ A run can be longer to keep a pause tag or a control token whole.
 
 When you [speak text as it arrives](#speak-text-as-it-arrives),
 each run takes consecutive sentences ready at its start, within those limits.
+A cut at 300 characters waits for more text only while the text so far
+ends with the start of a control token.
 It doesn't wait for more.
 A skipped sentence forces a break.
 
