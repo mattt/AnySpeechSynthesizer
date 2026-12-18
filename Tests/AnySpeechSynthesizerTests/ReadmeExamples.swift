@@ -158,7 +158,7 @@ private func readmeCustomModel() {
     private func readmeCaramel() async throws {
         let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
         if let request = try await synthesizer.assetInstallationRequest() {
-            print("Downloading \(request.progress.totalUnitCount) bytes")
+            print("Installing \(request.progress.totalUnitCount) bytes")
             try await request.downloadAndInstall()
         }
         try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")

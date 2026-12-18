@@ -411,8 +411,9 @@
         /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the files
         /// into the Hugging Face cache and verifies the size and the SHA-256 digest of each.
         /// The total of the request's progress is the number of bytes of all the files,
-        /// so an app can ask the user before it starts the download.
-        /// A file that is already in the cache is verified and not downloaded again.
+        /// so an app can tell the user the most that the request downloads before it starts.
+        /// A file that is already in the cache is verified and not downloaded again,
+        /// and its bytes count in the progress without a transfer.
         /// Requests that run at the same time share one download.
         ///
         /// The cache is `~/.cache/huggingface/hub`, or the directory that

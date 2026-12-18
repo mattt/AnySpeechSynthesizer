@@ -267,11 +267,13 @@ guard synthesizer.isAvailable else { return }
 
 `assetInstallationRequest()` returns `nil` for the system model.
 For Caramel-2, the request downloads and verifies five files (2.4 GB).
+Its progress counts the bytes of all five files, including files already in the cache,
+so the total is the most that the request downloads.
 
 ```swift
 let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
 if let request = try await synthesizer.assetInstallationRequest() {
-    print("Downloading \(request.progress.totalUnitCount) bytes")
+    print("Installing \(request.progress.totalUnitCount) bytes")
     try await request.downloadAndInstall()
 }
 try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")
