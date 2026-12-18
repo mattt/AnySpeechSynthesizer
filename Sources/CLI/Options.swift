@@ -8,6 +8,26 @@ enum Engine: String, CaseIterable, ExpressibleByArgument {
     #endif
 }
 
+/// The markup of the text, for the `--markup` option.
+enum Markup: String, CaseIterable, ExpressibleByArgument {
+    case plain
+    case ssml
+    #if MLX
+        case caramel
+    #endif
+
+    /// The markup of the library with the same name.
+    var value: SpeechText.Markup {
+        switch self {
+        case .plain: .plain
+        case .ssml: .ssml
+        #if MLX
+            case .caramel: .caramel
+        #endif
+        }
+    }
+}
+
 /// Options that select a speech synthesis model.
 struct ModelOptions: ParsableArguments {
     #if MLX

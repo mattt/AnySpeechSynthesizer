@@ -312,10 +312,15 @@ Omit the text argument to read standard input.
 $ swift run speak "Hello, world."
 $ swift run speak "Hello, world." --output hello.wav
 $ swift run speak --voice com.apple.voice.compact.en-GB.Daniel --rate 1.2 < chapter.txt
+$ swift run speak --markup ssml '<speak>One <break time="500ms"/> two.</speak>'
 $ swift run speak voices --language en
 $ swift run speak status
 $ swift run speak prepare
 ```
+
+`--markup` names the markup of the text: `plain` (the default) or `ssml`.
+`--ssml` is the same as `--markup ssml`.
+A model that doesn't accept the markup causes an `unsupportedMarkup` error; `speak` doesn't remove the markup.
 
 `status` checks availability and `prepare` installs assets.
 If the first argument names a subcommand, `speak` runs it.
@@ -331,6 +336,7 @@ $ swift run --traits MLX speak "Hello, world." --model caramel
 $ swift run --traits MLX speak "I can't believe it." --model caramel --tone happy --seed 7 --steps 10
 $ swift run --traits MLX speak "Hello, world." --model caramel --takes 2 --output hello.wav
 $ swift run --traits MLX speak "Hello, world." --model caramel --no-mastering --output hello.wav
+$ swift run --traits MLX speak "I did. <p:500> I still can't believe it." --model caramel --markup caramel
 $ swift run --traits MLX speak voices --model caramel
 $ swift run --traits MLX speak status --model caramel
 ```
@@ -342,6 +348,11 @@ another name is an error.
 a file without the loudness mastering, and playback without its fixed gain.
 Only the caramel model reads `--tone`, `--seed`, `--steps`, `--takes`, and `--no-mastering`;
 the system model ignores them.
+With `MLX` enabled, `--markup` also takes `caramel`, which is `SpeechText.caramel`:
+the tags `<p:200>`, `<p:500>`, and `<p:900>` request a short, medium, or long pause.
+Without it, the caramel model reads these characters as text.
+The caramel model doesn't accept `ssml`, and the system model doesn't accept `caramel`;
+each is an `unsupportedMarkup` error.
 Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
@@ -499,6 +510,8 @@ The model treats a tag as a hint, not as a length in milliseconds.
 ```swift
 try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
 ```
+
+With the `speak` command, use `--markup caramel`.
 
 The model's tokenizer also finds eleven special tokens in a text, as Cloudy's code does:
 `<unk>`, `<s>`, `</s>`, `<|im_end|>`, `<|im_start|>`, `<|tool_call|>`, `<|execute_start|>`,

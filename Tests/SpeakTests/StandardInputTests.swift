@@ -137,7 +137,60 @@ struct StandardInputTests {
         #expect(message.isEmpty)
     }
 
+    /// Runs the command with a text argument and an output file, and returns its status, its messages,
+    /// and the names of the files that it left.
+    private func run(_ arguments: [String]) async throws -> (status: Int32, message: String, names: [String]) {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        let (process, _, errors, exit) = try start(arguments: arguments + ["--output", output.path])
+        await waitForExit(of: process, exit)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return (process.terminationStatus, message, try FileManager.default.contentsOfDirectory(atPath: scratch.path))
+    }
+
+    /// `--markup ssml` gives the text to the model as SSML, as `--ssml` does:
+    /// the system model refuses a text that is not an SSML document, and it speaks the same text as plain text.
+    @Test(arguments: [["--markup", "ssml"], ["--ssml"], ["--ssml", "--markup", "ssml"]])
+    func markupOptionSelectsSSML(flags: [String]) async throws {
+        let marked = try await run(["Hello, world."] + flags)
+        #expect(marked.status == 1, "\(marked.message)")
+        #expect(marked.message == "error: The system cannot read the text as SSML.\n")
+        #expect(marked.names.isEmpty)
+
+        let plain = try await run(["Hello, world.", "--markup", "plain"])
+        withKnownIssue("The machine has no voice, so the command cannot speak.") {
+            #expect(plain.status == 0, "\(plain.message)")
+            #expect(plain.names == ["speech.wav"])
+        } when: {
+            plain.message.contains("no voice")
+        }
+    }
+
+    /// A markup that is not in the list, and two options that name different markup,
+    /// are errors of the command line, before any synthesis.
+    @Test func unknownOrContradictoryMarkupIsAnError() async throws {
+        let unknown = try await run(["Hello.", "--markup", "html"])
+        #expect(unknown.status == 64, "\(unknown.message)")
+        #expect(unknown.message.contains("html"))
+        #expect(unknown.names.isEmpty)
+
+        let contradictory = try await run(["Hello.", "--ssml", "--markup", "plain"])
+        #expect(contradictory.status == 64, "\(contradictory.message)")
+        #expect(contradictory.message.contains("--ssml and --markup plain name different markup."))
+        #expect(contradictory.names.isEmpty)
+    }
+
     #if MLX
+        /// `--markup caramel` gives the text to the model with Caramel-2's markup.
+        /// A model that does not accept that markup refuses the request, as for other markup.
+        @Test func caramelMarkupIsAnErrorForTheSystemModel() async throws {
+            let result = try await run(["I did. <p:500> I still can't believe it.", "--markup", "caramel"])
+            #expect(result.status == 1, "\(result.message)")
+            #expect(result.message == "error: The model does not accept caramel markup. It accepts: plain, ssml.\n")
+            #expect(result.names.isEmpty)
+        }
+
         /// A tone that is not one of the six is an error of the command line, before any synthesis.
         @Test func anUnknownToneIsAnError() async throws {
             let scratch = try makeScratch()
