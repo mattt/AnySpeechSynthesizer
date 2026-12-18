@@ -632,9 +632,33 @@ for a take of 320 patches (51 s), MLX's peak was 3.0 GB in such pieces and 10.2 
 Runs share the loaded weights.
 The weights stay loaded for 30 seconds after the last request is released,
 which can be later than the end of its audio.
-While the weights are loaded, the package limits MLX's process-wide cache of freed GPU buffers
-to 256 MiB, as Cloudy's code does, unless the limit is already lower.
-It restores the previous limit afterward unless the app has set another one.
+
+**The cache limit of MLX.** MLX keeps the GPU buffers that a computation frees, up to `Memory.cacheLimit`.
+That limit is one setting for the whole process, and the model changes it.
+When the weights load and the limit is over 256 MiB, the model remembers the limit and sets 256 MiB,
+as Cloudy's code does; a limit of 256 MiB or less stays.
+When the weights are released, the model puts the remembered limit back,
+but only if the limit is still exactly 256 MiB, and it clears the cache.
+So other MLX code in your app also runs with 256 MiB while the weights are loaded,
+which is until 30 seconds after the last request is released.
+The model also clears the cache after each request, which frees the cached buffers of other MLX code.
+
+Your app, or another package, can change the same setting, and nothing coordinates the changes.
+The limit after the release depends on the order of the changes:
+
+- A limit that your app sets while the weights are loaded stays after the release,
+  unless it is exactly 256 MiB.
+  The model takes that value for its own and replaces it with the limit that it remembered.
+- If another package lowers the limit after this model, and this model's weights are released first,
+  the model changes nothing.
+  A package that puts back the limit that it found then sets 256 MiB, and the limit from before both is lost.
+  It comes back only when the two release in the reverse order.
+- If another package also holds the limit at 256 MiB,
+  this model's release puts the earlier limit back while the other package still computes.
+
+If your app needs one limit for its own MLX code,
+set a limit under 256 MiB, which the model never changes,
+or set your limit again when your own work starts.
 
 #### Parity with Cloudy's code
 

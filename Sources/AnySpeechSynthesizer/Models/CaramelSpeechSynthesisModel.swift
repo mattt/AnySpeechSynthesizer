@@ -124,9 +124,36 @@
     /// The weights stay loaded for 30 seconds after the last request is released,
     /// which can be later than the end of its audio,
     /// so that the sentences of a text that arrives in pieces do not each load them.
-    /// While the weights are loaded, the model limits MLX's cache of free GPU buffers to 256 MB,
-    /// unless the limit is already lower.
-    /// The limit is one setting for the process, so it also applies to other MLX code in the app during that time.
+    ///
+    /// ### The cache limit of MLX
+    ///
+    /// MLX keeps the GPU buffers that a computation frees, up to `Memory.cacheLimit`.
+    /// The limit is one setting for the whole process, and the model changes it:
+    ///
+    /// - When the weights load, the model reads the limit. If the limit is over 256 MiB,
+    ///   the model remembers it and sets 256 MiB, as Cloudy's code does. A limit of 256 MiB or less stays.
+    /// - When the weights are released, the model puts back the limit that it remembered,
+    ///   but only if the limit is still exactly 256 MiB. Then it clears the cache.
+    ///
+    /// So the limit of 256 MiB also applies to the other MLX code of the process while the weights are loaded,
+    /// which is until 30 seconds after the last request is released. The model also clears the cache after each request,
+    /// which frees the cached buffers of other MLX code. That code then allocates them again; its results are the same.
+    ///
+    /// The app, or another package, can change the same setting, and nothing coordinates the changes.
+    /// The limit after the release then depends on the order of the changes:
+    ///
+    /// - A limit that the app sets while the weights are loaded stays after the release,
+    ///   unless it is exactly 256 MiB. The model takes that value for its own and replaces it
+    ///   with the limit that it remembered.
+    /// - When another package lowers the limit after this model, and this model's weights are released first,
+    ///   the model changes nothing. A package that puts back the limit that it found then sets 256 MiB,
+    ///   and the limit from before both is lost. It comes back only when the two release in the reverse order.
+    /// - When another package also holds the limit at 256 MiB, this model's release puts the earlier limit back
+    ///   while the other package still computes.
+    ///
+    /// An app that needs one limit for its own MLX code has two safe choices.
+    /// It can set a limit under 256 MiB, which the model never changes.
+    /// Or it can set its limit again when its own work starts, and not expect the value to stay.
     ///
     /// ## License
     ///
