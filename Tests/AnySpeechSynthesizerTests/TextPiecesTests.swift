@@ -274,6 +274,41 @@ private struct StubbornText: AsyncSequence, Sendable {
         #expect(isSame)
     }
 
+    @Test func aCutAtTheLimitIsNotInsideAWholeString() {
+        let tokens = ["<s>", "<|im_end|>"]
+        func segments(of pieces: [String]) -> [Segment] {
+            var splitter = SentenceSplitter(wholeStrings: tokens)
+            let segments = pieces.flatMap { splitter.add($0) }
+            return segments + splitter.finish()
+        }
+        // The case of the review: the limit of 300 characters is inside the token.
+        let text = String(repeating: "a", count: 298) + "<s>" + "bbb"
+        #expect(self.segments(of: [text]).map(\.text.count) == [300, 4])
+        #expect(segments(of: [text]).map(\.text.count) == [301, 3])
+        #expect(segments(of: [text]).map(\.offset) == [0, 301])
+
+        // The limit is at each place before a token, inside it, and after it, and the text arrives in any two pieces.
+        for token in tokens {
+            for count in 288 ... 301 {
+                let text = String(repeating: "a", count: count) + token + String(repeating: "b", count: 310)
+                let whole = segments(of: [text])
+                #expect(whole.map(\.text).joined() == text)
+                #expect(whole.count { $0.text.contains(token) } == 1, "\(count) \(token)")
+                #expect(whole.allSatisfy { $0.text.count < SentenceSplitter.maximumLength + token.count })
+                let isSame = text.indices.allSatisfy { index in
+                    segments(of: [String(text[..<index]), String(text[index...])]) == whole
+                }
+                #expect(isSame, "\(count) \(token)")
+                #expect(segments(of: text.map { String($0) }) == whole)
+            }
+        }
+        // A cut after whitespace is never inside a token, so it does not wait for the text after it.
+        var splitter = SentenceSplitter(wholeStrings: tokens)
+        #expect(splitter.add(String(repeating: "word ", count: 60) + "x").count == 1)
+        // The start of a token at the end of the text is not a token.
+        #expect(segments(of: [String(repeating: "a", count: 299) + "<s"]).map(\.text.count) == [300, 1])
+    }
+
     @Test func whitespaceIsNotASegment() {
         #expect(segments(of: ["  ", "\n", " "]).isEmpty)
         #expect(segments(of: []).isEmpty)
@@ -839,6 +874,30 @@ struct TextPiecesTests {
         }
         #expect(try await TestAudio.result(of: first).get() > 0)
         continuation.finish()
+    }
+
+    /// A model whose text has a control token. The pipeline gives it each token whole.
+    private struct TokenModel: SpeechSynthesisModel, WholeStringModel {
+        var base: FakeModel
+        var wholeStrings: [String] { ["<s>"] }
+
+        func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            try await base.makeExecutor(for: request)
+        }
+    }
+
+    @Test func aRunOfTextInPiecesHasAModelsWholeStringWhole() async throws {
+        let text = String(repeating: "a", count: 298) + "<s>" + String(repeating: "b", count: 40)
+        for index in [text.startIndex, text.index(text.startIndex, offsetBy: 299), text.endIndex] {
+            let model = TokenModel(base: model(markers: false))
+            let pieces = [String(text[..<index]), String(text[index...])]
+            _ = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: self.text(pieces)))
+            #expect(model.base.log.requests.map(\.text.string.count) == [301, 40])
+        }
+        // A model without such strings gets the cut at the limit.
+        let plain = model(markers: false)
+        _ = try await TestAudio.collect(SpeechSynthesizer(model: plain).streamSynthesis(of: self.text([text])))
+        #expect(plain.log.requests.map(\.text.string.count) == [300, 41])
     }
 
     @Test func aSentenceWithNoWordIsSkippedAndTheMarkersAfterItKeepTheirPlaces() async throws {

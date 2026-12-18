@@ -256,6 +256,28 @@
             }
         }
 
+        /// A text that arrives in pieces has each control token whole in one run, as the plan of the whole text has,
+        /// wherever its elements end.
+        @Test func textInPiecesHasTheRunsOfTheWholeText() throws {
+            let model = CaramelSpeechSynthesisModel()
+            #expect(model.wholeStrings == CaramelTokenizer.controlTokens)
+            /// The runs of a text in pieces: the segments of the synthesizer's splitter, each as the plan cuts it.
+            func runs(of pieces: [String]) -> [String] {
+                var splitter = SentenceSplitter(wholeStrings: model.wholeStrings)
+                let segments = pieces.flatMap { splitter.add($0) } + splitter.finish()
+                return segments.flatMap { CaramelPlan.segments(of: $0.text, keepingPauseTags: false) }
+            }
+            for token in CaramelTokenizer.controlTokens {
+                // The limit of 300 characters is before the last character of the token. Neither part can join another.
+                let text = String(repeating: "a", count: 301 - token.count) + token + String(repeating: "b", count: 310)
+                let whole = CaramelPlan.segments(of: text, keepingPauseTags: false)
+                #expect(whole.first?.hasSuffix(token) == true, "\(token)")
+                let isSame = text.indices.allSatisfy { runs(of: [String(text[..<$0]), String(text[$0...])]) == whole }
+                #expect(isSame, "\(token)")
+                #expect(runs(of: text.map { String($0) }) == whole, "\(token)")
+            }
+        }
+
         /// A pause tag stays whole, and it stays in the text only with the model's markup.
         @Test func planKeepsPauseTagsWhole() throws {
             let text = "I did. <p:500> I still can't believe it."

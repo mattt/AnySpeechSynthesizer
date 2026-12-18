@@ -621,31 +621,14 @@
         /// while they have no more characters together than the splitter's limit for one.
         /// So short sentences share a run, and the model reads them with the intonation of one text.
         ///
-        /// The splitter knows nothing of pause tags and control tokens. It cuts a long run of characters
-        /// with no whitespace at a count of characters, which can be inside one, and it does not return a part
-        /// with no letter and no digit, such as the ">" that ends a tag. So this function takes only the places
-        /// of the parts from the splitter. A part that starts inside a tag or a token starts after it,
-        /// and a part that ends inside one ends after it, so each is whole in one run, as the tokenizer reads it.
+        /// The splitter cuts a long run of characters with no whitespace at a count of characters.
+        /// It does not make that cut inside a pause tag that the model reads, or inside a control token:
+        /// the cut is after it, so each is whole in one run, as the tokenizer reads it.
+        /// A text that arrives in pieces has the same cuts, because the synthesizer's splitter
+        /// has the control tokens from ``CaramelSpeechSynthesisModel/wholeStrings``.
         static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
-            var splitter = SentenceSplitter()
-            let found = splitter.add(text) + splitter.finish()
-            let units = Array(text.utf16)
-            let marks = CaramelTokenizer.markRanges(in: units, withPauseTags: keepingPauseTags)
-            /// The end of the tag or token that a place is inside, or the place.
-            func afterMark(_ place: Int) -> Int {
-                marks.first { $0.lowerBound < place && place < $0.upperBound }?.upperBound ?? place
-            }
-            var parts: [String] = []
-            for segment in found {
-                guard !marks.isEmpty else {
-                    parts.append(segment.text)
-                    continue
-                }
-                let start = afterMark(segment.offset)
-                let end = afterMark(segment.offset + segment.text.utf16.count)
-                guard start < end else { continue }
-                parts.append(String(decoding: units[start ..< end], as: UTF16.self))
-            }
+            var splitter = SentenceSplitter(wholeStrings: CaramelTokenizer.marks(withPauseTags: keepingPauseTags))
+            let parts = (splitter.add(text) + splitter.finish()).map(\.text)
 
             var runs: [String] = []
             var count = 0
@@ -683,6 +666,12 @@
     extension CaramelSpeechSynthesisModel: SentenceJoiningModel {
         /// A run of sentences that wait in a text in pieces has the limit of a run of a whole text.
         var maximumSentencesPerRun: Int { CaramelPlan.maximumSentencesPerRun }
+    }
+
+    extension CaramelSpeechSynthesisModel: WholeStringModel {
+        /// The control tokens, which the tokenizer finds in plain text.
+        /// A text that arrives in pieces is plain, so its pause tags are text, and a cut can divide one.
+        var wholeStrings: [String] { CaramelTokenizer.marks(withPauseTags: false) }
     }
 
     extension CaramelSpeechSynthesisModel {

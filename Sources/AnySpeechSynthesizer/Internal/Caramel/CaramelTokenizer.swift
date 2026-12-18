@@ -298,10 +298,17 @@
             ranges(of: pauseTokens.map { Array($0.tag.utf16) }, in: units).map(\.range)
         }
 
+        /// The control tokens, and the pause tags when the model reads them.
+        ///
+        /// Each starts with "<" and ends with ">", with neither character between them,
+        /// so no two of them can overlap in a text.
+        static func marks(withPauseTags: Bool) -> [String] {
+            controlTokens + (withPauseTags ? pauseTokens.map(\.tag) : [])
+        }
+
         /// The ranges of the pause tags, when the model reads them, and of the control tokens, in order.
         static func markRanges(in units: [UInt16], withPauseTags: Bool) -> [Range<Int>] {
-            let strings = (controlTokens + (withPauseTags ? pauseTokens.map(\.tag) : [])).map { Array($0.utf16) }
-            return ranges(of: strings, in: units).map(\.range)
+            ranges(of: marks(withPauseTags: withPauseTags).map { Array($0.utf16) }, in: units).map(\.range)
         }
 
         /// Returns a text with a space in place of each control token and each pause tag.

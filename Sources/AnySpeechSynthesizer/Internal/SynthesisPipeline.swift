@@ -46,6 +46,16 @@ protocol StreamStateModel {
     ) async throws -> any SpeechSynthesisExecutor
 }
 
+/// A model whose text can have strings that one run must have whole, such as control tokens.
+///
+/// A text that arrives in pieces is cut at a count of characters when it has no end of a sentence
+/// and no whitespace. For such a model, the pipeline does not make that cut inside one of the strings,
+/// so the model reads the string in a text in pieces as it does in a text that it gets whole.
+protocol WholeStringModel {
+    /// The strings in plain text. They have no whitespace, and no two of them can overlap in a text.
+    var wholeStrings: [String] { get }
+}
+
 struct SynthesisPipeline {
     /// Returns the next piece of a text, or `nil` after the last piece.
     typealias TextReader = (isolated (any Actor)?) async throws -> String?
@@ -125,6 +135,7 @@ struct SynthesisPipeline {
                 delivery: .incremental
             )
             self.makeReader = makeReader
+            splitter = SentenceSplitter(wholeStrings: (model as? any WholeStringModel)?.wholeStrings ?? [])
         }
     }
 
