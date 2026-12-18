@@ -271,18 +271,24 @@ public struct SpeechSynthesizer: Sendable {
     ///
     /// The synthesizer speaks the text sentence by sentence, in runs of the model with the same voice and options.
     /// A run is one sentence, with one exception: the Caramel-2 model joins sentences, as described below.
-    /// A sentence is ready to speak when the first letter of the next sentence has arrived,
-    /// or when the text ends, because the last sentence so far can still grow.
+    /// A sentence is ready to speak when the text after it can no longer continue it, or when the text ends,
+    /// because the last sentence so far can still grow.
+    /// After a full stop, the first letter of the next sentence makes the sentence ready:
+    /// in "It costs 3. 50", the number can still be part of the first sentence.
+    /// After "!" or "?", the first character of the next sentence is enough, also a digit.
     /// A sentence that ends its line is ready when text arrives after the line; the newline alone is not enough.
-    /// Text of more than 300 characters with no end of a sentence is cut after its last whitespace in that length,
-    /// or at 300 characters when it has no whitespace, and the part before the cut is ready at once.
+    /// Text of more than 300 characters with no sentence that is ready is cut after its last whitespace
+    /// in that length, or at 300 characters when it has no whitespace, and the part before the cut is ready at once.
+    /// So the text that waits for the end of a sentence is never longer than that.
+    /// Characters with very many code units, such as a letter with hundreds of combining marks,
+    /// are also cut at 2,400 UTF-16 code units.
     /// The sentences do not depend on where the elements end.
     ///
     /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
     /// A run can be longer to keep a pause tag or a control token whole.
     /// A run starts when one or more sentences are ready. It has the sentences that are ready then
     /// and follow each other in the text: it does not wait for further text to fill the run.
-    /// The last sentence so far is not ready, so it does wait for the next letter or the end of the text.
+    /// The last sentence so far is not ready, so it does wait for the text after it or the end of the text.
     /// For this model, the stream also reads further elements while the model speaks a run,
     /// so the sentences that become ready during a run can share the next run.
     /// It stops reading when it has 600 UTF-16 code units or more after the text of the current run,

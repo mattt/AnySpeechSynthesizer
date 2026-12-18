@@ -55,7 +55,7 @@
     /// as ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(Text,_,_)`` defines it.
     /// It has the sentences that are ready then and follow each other in the text, with the same limits,
     /// and it does not wait for further text to fill the run.
-    /// The last sentence so far is not ready until the first letter of the next sentence arrives
+    /// The last sentence so far is not ready until the next sentence starts
     /// or the text ends, so it does wait for one of these.
     /// The synthesizer reads further text while the model speaks,
     /// so the sentences that become ready during a run share the next run.

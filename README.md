@@ -139,12 +139,14 @@ try await speech.value
 
 Send only new text.
 Element boundaries can fall midword without affecting sentence breaks.
-A sentence is ready when the next sentence's first letter arrives or input ends.
+A sentence is ready when later text can no longer continue it,
+usually at the next sentence's first letter, or when input ends.
 At line breaks, the synthesizer waits for text after the newline.
-Text of more than 300 characters with no end of a sentence
+Text of more than 300 characters with no ready sentence
 is cut after its last whitespace in that length,
 or at 300 characters when it has none,
 and the part before the cut is ready at once.
+So text without letters, such as a long run of numbers, doesn't wait for the end of input.
 Sentences without letters or digits, such as a lone emoji, are skipped.
 If none remain, synthesis throws `invalidText`.
 

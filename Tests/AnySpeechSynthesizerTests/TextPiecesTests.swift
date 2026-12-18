@@ -211,6 +211,69 @@ private struct StubbornText: AsyncSequence, Sendable {
         #expect(segments(of: ["\u{0663}"]) == [Segment(text: "\u{0663}", offset: 0)])
     }
 
+    @Test func sentencesWithNoLetterAreCompleteBeforeTheTextEnds() {
+        // After "!", a digit starts the next sentence as a letter does.
+        let piece = String(repeating: "1! ", count: 100)
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for _ in 0 ..< 10 {
+            let new = splitter.add(piece)
+            #expect(new.count >= 99)
+            segments += new
+        }
+        segments += splitter.finish()
+        #expect(segments.count == 1_000)
+        #expect(segments.dropLast().allSatisfy { $0.text == "1! " })
+        #expect(segments.map(\.offset) == Array(stride(from: 0, to: 3_000, by: 3)))
+        #expect(self.segments(of: [String(repeating: piece, count: 10)]) == segments)
+
+        // After a full stop, a number can still continue the sentence, until the next full stop shows that it did not.
+        #expect(splitter.add("1. 2").isEmpty)
+        #expect(splitter.add(". 3") == [Segment(text: "1. ", offset: 3_000)])
+        // The end of the text makes the ends of the sentences that remain certain.
+        #expect(splitter.finish() == [Segment(text: "2. ", offset: 3_003), Segment(text: "3", offset: 3_006)])
+    }
+
+    @Test func textThatWaitsForTheEndOfASentenceHasALimit() {
+        // No letter follows the full stop, so its sentence never becomes certain.
+        let pieces = ["One. "] + (0 ..< 2_000).map { "\($0) " }
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for piece in pieces {
+            segments += splitter.add(piece)
+            #expect(splitter.waitingUnitCount <= SentenceSplitter.maximumLength)
+        }
+        #expect(segments.count >= 25)
+        #expect(segments.first?.text.hasPrefix("One. 0 1 2 ") == true)
+        #expect(segments.allSatisfy { $0.text.count <= SentenceSplitter.maximumLength && $0.text.hasSuffix(" ") })
+        segments += splitter.finish()
+        #expect(segments.map(\.text).joined() == pieces.joined())
+        #expect(self.segments(of: [pieces.joined()]) == segments)
+        #expect(self.segments(of: pieces.joined().map { String($0) }) == segments)
+    }
+
+    @Test func aCharacterWithoutEndIsCutAtALimitOfCodeUnits() {
+        // One letter with 10,000 combining marks is one character.
+        let marks = String(repeating: "\u{301}", count: 10_000)
+        let text = "Go. a" + marks + " End \u{1F600}" + String(repeating: "\u{1F3FB}\u{200D}\u{1F600}", count: 2_000)
+        #expect(text.count < 20)
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for scalar in text.unicodeScalars {
+            segments += splitter.add(String(scalar))
+            #expect(splitter.waitingUnitCount <= SentenceSplitter.maximumUnitCount + 2)
+        }
+        segments += splitter.finish()
+        #expect(segments.allSatisfy { $0.text.utf16.count <= SentenceSplitter.maximumUnitCount })
+        // The first part of the long character has its letter, and the last part has the word after it.
+        // The parts between them have marks only, and nothing to speak.
+        #expect(segments.map(\.offset) == [0, 4, 4 + 4 * SentenceSplitter.maximumUnitCount])
+        #expect(segments.map(\.text.utf16.count) == [4, SentenceSplitter.maximumUnitCount, 406])
+        // The values are too long to print.
+        let isSame = self.segments(of: [text]) == segments
+        #expect(isSame)
+    }
+
     @Test func whitespaceIsNotASegment() {
         #expect(segments(of: ["  ", "\n", " "]).isEmpty)
         #expect(segments(of: []).isEmpty)
@@ -756,6 +819,26 @@ struct TextPiecesTests {
         continuation.yield("o.")
         continuation.finish()
         _ = try await TestAudio.result(of: reader).get()
+    }
+
+    /// Text with no letter does not wait for the end of the text:
+    /// numbers after "!" are sentences, and numbers after a full stop are cut at the limit of a segment.
+    @Test(arguments: [
+        ["1! 2! 3! "],
+        ["One. "] + [String](repeating: "12 ", count: 200),
+    ])
+    func textWithNoLetterIsSpokenBeforeTheTextEnds(pieces: [String]) async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text)
+        for piece in pieces { continuation.yield(piece) }
+
+        // The text stays open, and the first audio arrives.
+        let first = Task<Int, any Error> {
+            for try await piece in stream { return piece.samples.frameCount }
+            return 0
+        }
+        #expect(try await TestAudio.result(of: first).get() > 0)
+        continuation.finish()
     }
 
     @Test func aSentenceWithNoWordIsSkippedAndTheMarkersAfterItKeepTheirPlaces() async throws {

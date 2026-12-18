@@ -371,7 +371,7 @@
             ///
             /// The small model has 128 positions and a voice of 5, so a run has at most 122 tokens.
             /// A combining mark is 2 tokens of the small tokenizer, and the splitter counts it as no character,
-            /// so the plan of the request does not cut the text.
+            /// so the plan of the request does not cut the text under the splitter's limit of 2,400 code units.
             @CaramelDevice @Test func runWithTooManyTokensIsRefused() throws {
                 let runtime = try CaramelTiny.runtime()
                 func tokens(marks: Int) throws -> [Int32] {
@@ -393,7 +393,7 @@
                 )
                 #expect(runtime.nextPatch(of: &generation) != nil)
 
-                for marks in [most + 1, 200, 9_000] {
+                for marks in [most + 1, 200, 2_000] {
                     let long = try tokens(marks: marks)
                     #expect(long.count > 122)
                     #expect {

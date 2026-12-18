@@ -7,14 +7,21 @@ import Foundation
 /// So the splitter returns a sentence only when the start of the next sentence has arrived,
 /// or when the text ends.
 ///
-/// Text that does not end a sentence, such as a long list without punctuation,
-/// must not wait for its end.
-/// When a sentence is longer than ``maximumLength``, complete or not,
-/// the splitter cuts it after the last whitespace in that length, or at that length when it has no whitespace.
-///
-/// The end of a sentence is not certain until a letter follows it:
+/// The end of a sentence is not certain while later text can remove it:
 /// after "One. (", the text "two)." continues the sentence, and "Two)." starts a new one.
-/// The splitter waits for that letter, or for the end of the line or of the text.
+/// The splitter asks Foundation whether a small letter after the text so far would remove the end,
+/// which is the one continuation that can, and it waits while the answer is yes.
+/// So "One. " waits for a letter, and "One! " is certain when any character of the next sentence follows.
+/// The end of a line is certain when a character follows the line.
+///
+/// Text that does not end a sentence, such as a long list without punctuation,
+/// must not wait for its end, and the text that waits must not grow without a limit.
+/// When ``maximumLength`` characters have no end of a sentence that is certain,
+/// the splitter cuts them after the last whitespace in that length, or at that length when it has no whitespace.
+/// The same limit is for a sentence that is complete.
+/// Characters can have any number of code units, so the splitter also cuts at ``maximumUnitCount``
+/// UTF-16 code units, between two characters, or inside a character that alone is longer.
+/// After each call, the splitter keeps no more than these limits.
 ///
 /// The segments are in the order of the text.
 /// The splitter does not return a segment with no letter and no digit,
@@ -33,10 +40,19 @@ struct SentenceSplitter {
     /// The most characters of a segment that does not end a sentence.
     static let maximumLength = 300
 
+    /// The most UTF-16 code units of a segment that does not end a sentence.
+    ///
+    /// Ordinary text has one or two code units for each character, so this limit does not change its segments.
+    /// It is for characters with many code units, such as a letter with combining marks without end.
+    static let maximumUnitCount = 8 * maximumLength
+
     /// The text that is not in a returned segment yet.
     private var rest = ""
     /// The offset of `rest` in the whole text, in UTF-16 code units.
     private var offset = 0
+
+    /// The UTF-16 code units of the text that is not in a returned segment yet.
+    var waitingUnitCount: Int { rest.utf16.count }
 
     /// Adds the next piece of the text, and returns the segments that are complete.
     ///
@@ -44,70 +60,95 @@ struct SentenceSplitter {
     /// a text gives the same segments in one piece and in many.
     mutating func add(_ text: String) -> [Segment] {
         rest += text
-        var segments: [Segment] = []
-        var starts: [String.Index] = []
-        rest.enumerateSubstrings(in: rest.startIndex..., options: [.bySentences, .substringNotRequired]) {
-            _,
-            _,
-            enclosingRange,
-            _ in
-            starts.append(enclosingRange.lowerBound)
-        }
-        var consumed = rest.startIndex
-        for (index, start) in starts.enumerated() {
-            let isLast = index == starts.count - 1
-            let end = isLast ? rest.endIndex : starts[index + 1]
-            // The limit is for every sentence, so a long sentence has the same cuts when it arrives whole.
-            consumed = cut(rest[start ..< end], into: &segments)
-            // The last sentence can still grow.
-            guard !isLast, isFirm(rest[consumed ..< end], before: rest[end...]) else { break }
-            take(String(rest[consumed ..< end]), into: &segments)
-            consumed = end
-        }
-        rest = String(rest[consumed...])
-        return segments
+        return takeSegments(isEnded: false)
     }
 
-    /// Returns the text that remains when the text has ended, or `nil` when no text remains.
+    /// Returns the text that remains when the text has ended, or no segment when no text remains.
     ///
-    /// The text that remains is one sentence, with the characters after it that did not start a new sentence.
+    /// The ends of the sentences in the text that remains are certain now, so each sentence is a segment.
     mutating func finish() -> [Segment] {
+        takeSegments(isEnded: true)
+    }
+
+    /// Takes the segments that are complete from the start of the text that waits.
+    ///
+    /// Each decision reads a limited part of the text, and only when all of that part has arrived,
+    /// so the decision is the same wherever the pieces of the text end.
+    private mutating func takeSegments(isEnded: Bool) -> [Segment] {
         var segments: [Segment] = []
-        let start = cut(rest[...], into: &segments)
-        take(String(rest[start...]), into: &segments)
-        rest = ""
+        var start = rest.startIndex
+        while start < rest.endIndex {
+            let text = rest[start...]
+            let window = text[..<limit(of: text)]
+            let isFull = window.endIndex < text.endIndex
+            // Text after the limit does not make an end certain: it would not be there for every piece.
+            if let end = sentenceEnd(in: window, isFinal: isEnded && !isFull) {
+                take(String(window[..<end]), into: &segments)
+                start = end
+                continue
+            }
+            // Text under the limit can still get the end of its sentence.
+            guard isFull else { break }
+            var end = window.endIndex
+            if let space = window.lastIndex(where: \.isWhitespace), space > window.startIndex {
+                end = window.index(after: space)
+            }
+            take(String(window[..<end]), into: &segments)
+            start = end
+        }
+        rest = String(rest[start...])
         return segments
     }
 
-    /// Whether the end of a sentence stays the end when more text arrives.
+    /// Returns the end of the part of a text that is within the limits of a segment.
+    ///
+    /// The end is after ``maximumLength`` characters, or before the character that passes
+    /// ``maximumUnitCount`` UTF-16 code units. When the first character alone passes that number,
+    /// the end is inside it, between two Unicode scalars.
+    private func limit(of text: Substring) -> String.Index {
+        var end = text.startIndex
+        var characterCount = 0
+        var unitCount = 0
+        while end < text.endIndex, characterCount < Self.maximumLength {
+            let next = text.index(after: end)
+            unitCount += text.utf16.distance(from: end, to: next)
+            guard unitCount <= Self.maximumUnitCount else { break }
+            end = next
+            characterCount += 1
+        }
+        guard end == text.startIndex, end < text.endIndex else { return end }
+        let unit = text.utf16.index(text.startIndex, offsetBy: Self.maximumUnitCount)
+        // A place between the two code units of one scalar is not a place in the string.
+        return unit.samePosition(in: text.base.unicodeScalars) ?? text.utf16.index(before: unit)
+    }
+
+    /// Returns the end of the first sentence of a text, when later text cannot remove that end.
     ///
     /// The rules for sentences look past the characters that follow a full stop, to the next letter:
     /// "One. (two)." is one sentence, and "One. (Two)." is two.
-    /// So the end is firm when a letter follows, or when the sentence ends its line.
-    private func isFirm(_ sentence: Substring, before following: Substring) -> Bool {
-        sentence.last?.isNewline == true || following.contains(where: \.isLetter)
-    }
-
-    /// Takes segments from the start of a sentence while it is longer than the limit.
+    /// A small letter is the continuation that removes an end, so the function asks for the sentences
+    /// of the text with a small letter after it. An end that is still there stays, whatever text follows.
+    /// The end of the text itself is never such an end: the last sentence can still grow.
     ///
-    /// A cut is after the last whitespace in the limit, or at the limit when that part has no whitespace.
-    ///
-    /// - Returns: The start of the part of the sentence that remains, which is not longer than the limit.
-    private mutating func cut(_ sentence: Substring, into segments: inout [Segment]) -> String.Index {
-        var sentence = sentence
-        while let limit = sentence.index(
-            sentence.startIndex,
-            offsetBy: Self.maximumLength,
-            limitedBy: sentence.endIndex
-        ), limit < sentence.endIndex {
-            var end = limit
-            if let space = sentence[..<limit].lastIndex(where: \.isWhitespace), space > sentence.startIndex {
-                end = sentence.index(after: space)
-            }
-            take(String(sentence[..<end]), into: &segments)
-            sentence = sentence[end...]
+    /// - Parameters:
+    ///   - text: The text, from the start of a sentence.
+    ///   - isFinal: Whether the text has ended, and `text` is all that remains.
+    ///     The ends of its sentences are then certain, and the end of the text is one.
+    private func sentenceEnd(in text: Substring, isFinal: Bool) -> String.Index? {
+        let probe = isFinal ? String(text) : text + "a" as String
+        var end: String.Index?
+        probe.enumerateSubstrings(in: probe.startIndex..., options: [.bySentences, .substringNotRequired]) {
+            _,
+            _,
+            enclosingRange,
+            stop in
+            guard enclosingRange.lowerBound > probe.startIndex else { return }
+            end = enclosingRange.lowerBound
+            stop = true
         }
-        return sentence.startIndex
+        guard let end else { return isFinal ? text.endIndex : nil }
+        let place = text.utf16.index(text.startIndex, offsetBy: probe.utf16.distance(from: probe.startIndex, to: end))
+        return place < text.endIndex || isFinal ? place : nil
     }
 
     /// Counts a segment's length, and keeps the segment when it has a letter or a digit to speak.
