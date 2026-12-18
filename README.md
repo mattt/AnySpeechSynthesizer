@@ -337,8 +337,9 @@ $ swift run --traits MLX speak status --model caramel
 
 `--tone` takes one of `normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`;
 another name is an error.
-`--takes` sets the number of takes of each run for a file, from 1 through 4,
-and `--no-mastering` writes the chosen take without the loudness mastering.
+`--takes` sets the number of takes of each run for a file, from 1 through 4.
+`--no-mastering` gives audio at the vocoder's own level:
+a file without the loudness mastering, and playback without its fixed gain.
 Only the caramel model reads `--tone`, `--seed`, `--steps`, `--takes`, and `--no-mastering`;
 the system model ignores them.
 Neither synthesis nor `status` downloads files.
@@ -545,15 +546,43 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 ```
 
 `takes` is from 1 through 4. Fewer takes use less time and memory; one take is still mastered.
-Set `mastersLoudness` to `false` for the chosen take at the vocoder's own level,
-for example when your app has its own loudness processing:
+
+A stream or playback has one take, and the model can't master it,
+because the mastering measures the loudness of the whole run.
+The vocoder's own level is low, so the model gives every sample of a stream a fixed gain of 9 dB
+and limits the peaks to -1.35 dB.
+The limiter lowers its gain at the sample that would pass the limit,
+and the gain then recovers with a time constant of 50 ms.
+It reads no sample ahead, so the first audio is not later.
+Cloudy's `stream` has no such gain.
+
+These are the values of 72 streams with 7 steps (6 texts, both voices, and the six tones),
+measured on 2026-12-17:
+
+| | Median | Range |
+| --- | --- | --- |
+| Loudness at the vocoder's own level | -24.4 LUFS | -37.9 to -18.7 LUFS |
+| Peak at the vocoder's own level | -5.1 dBFS | -18.3 to -0.1 dBFS |
+| Gain that brings a stream to -16 LUFS | 8.4 dB | 2.7 to 21.9 dB |
+| Loudness with the gain and the limiter | -16.3 LUFS | -28.9 to -12.8 LUFS |
+| Level with the gain and the limiter | -17.0 dBFS RMS | -30.4 to -13.2 dBFS RMS |
+| Level of the same audio after the mastering of a file | -16.8 dBFS RMS | -18.7 to -15.4 dBFS RMS |
+
+The gain brings the median stream to the loudness of a file, but it doesn't make streams equal.
+The model speaks some runs more quietly than others, and only the mastering of a file removes that difference.
+The female voice was 2.6 dB quieter than the male voice in the median,
+and the medians of the six tones were within 3.3 dB of each other.
+The vocoder's peaks are about 20 dB over its level, so the limiter works in most streams:
+it lowered 12% of the samples by more than 1 dB, and one sample by 10.3 dB.
+
+Set `mastersLoudness` to `false` for audio at the vocoder's own level,
+for example when your app has its own loudness processing.
+A file then has the chosen take without the mastering,
+and a stream or playback has neither the gain nor the limiter:
 
 ```swift
 options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
 ```
-
-A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
-so it is quieter than a file of the same text.
 
 #### What this version does not do
 
@@ -627,6 +656,8 @@ For the other text, both kept the fourth take.
 The scoring and the mastering are in float64 on the CPU, so from the same input they give Python's values.
 The tests in `CaramelSignalTests` compare the filters, the loudness meter, the scores, and the mastering
 with values from SciPy 1.15.3, NumPy 2.2.6, and pyloudnorm 0.2.0, and they need no model files.
+Python's `stream` has no gain, so the tests compare a stream with `mastersLoudness` set to `false`,
+which is the audio before the package's gain.
 
 A recognizer transcribed 10 sentences (144 words) from each implementation and voice,
 with `hear --backend apple` on 2026-12-16.
@@ -732,7 +763,8 @@ Provide any credits in `attribution`.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
-  A stream or playback has one take of each run, without the loudness mastering that a file has.
+  A stream or playback has one take of each run, with a fixed gain in place of the loudness mastering of a file,
+  so the loudness of its runs can differ.
   The package's tests run it with MLX Swift 0.33.1 only.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

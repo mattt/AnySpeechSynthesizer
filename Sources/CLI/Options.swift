@@ -68,8 +68,8 @@ struct ModelOptions: ParsableArguments {
             name: .customLong("no-mastering"),
             help: ArgumentHelp(
                 """
-                Write the chosen take of the caramel model at its own level, without the loudness mastering \
-                of a file. Playback is not mastered.
+                Give the audio of the caramel model at the vocoder's own level: a file without \
+                the loudness mastering, and playback without its fixed gain of 9 dB.
                 """
             )
         )

@@ -7,7 +7,8 @@
 // the code is rewritten in Swift for MLX Swift; a run is a value that makes one patch for each call,
 // where the original has a generator; the noise comes from a key for each run and not from MLX's global state;
 // the vocoder decodes a whole take a few patches at a time, where the original decodes it in one call;
-// the code sets no memory limit; and the thread, the sharing of the loaded weights, and the queue of runs are new.
+// the code sets no memory limit; the thread, the sharing of the loaded weights, and the queue of runs are new;
+// and the pieces of a stream get a fixed gain and a peak limiter, where the original returns the vocoder's samples.
 // See the NOTICE file.
 
 #if MLX
@@ -727,6 +728,7 @@
 
     /// Speaks the segments of one request, one after the other, and returns the audio in pieces of two patches.
     ///
+    /// The pieces have the fixed gain and the limiter of ``CaramelStreamLevel``, unless the plan turns them off.
     /// The executor's state belongs to ``CaramelDevice``.
     /// It enters the runtime's queue with its first call and leaves it when the run ends or the executor is released,
     /// so the runtime holds the caches of one run at a time.
@@ -761,14 +763,27 @@
         private var segmentIndex = 0
         private var generation: CaramelGeneration?
         private var vocoderState: CaramelVocoder.StreamState?
+        /// The gain and the limiter of a stream, or `nil` for a plan without them.
+        /// One value serves all the runs of the request, so the limiter's gain goes from one run to the next.
+        private var streamLevel: CaramelStreamLevel?
         private var isAdmitted = false
         private var isFinished = false
         /// The queue of this executor's calls.
         private nonisolated let calls = CaramelAdmission()
 
-        nonisolated init(runtime: CaramelRuntime, plan: CaramelPlan) {
+        /// Creates an executor.
+        ///
+        /// - Parameter streamGainInDecibels: The fixed gain of a stream. Tests pass another value.
+        nonisolated init(
+            runtime: CaramelRuntime,
+            plan: CaramelPlan,
+            streamGainInDecibels: Double = CaramelStreamLevel.gainInDecibels
+        ) {
             self.runtime = runtime
             self.plan = plan
+            streamLevel =
+                plan.appliesStreamGain
+                ? CaramelStreamLevel(sampleRate: runtime.sampleRate, gainInDecibels: streamGainInDecibels) : nil
         }
 
         // The last owner can be on any thread. The deinitializer frees the run's caches on the thread of
@@ -818,7 +833,9 @@
                     }
                     if generation?.isFinished == true { generation = nil }
                     guard !patches.isEmpty else { continue }
-                    let samples = runtime.vocoder.decode(concatenated(patches, axis: 1), state: &vocoderState)
+                    var samples = runtime.vocoder.decode(concatenated(patches, axis: 1), state: &vocoderState)
+                    // The original's `stream` returns the vocoder's samples. The gain is this package's.
+                    if streamLevel != nil { samples = streamLevel!.apply(to: samples) }
                     return AudioSamples(samples, sampleRate: runtime.sampleRate)
                 }
             } catch {

@@ -135,6 +135,13 @@
             // A stream is never mastered, whatever the value.
             #expect(try !plan(.incremental).mastersLoudness)
             #expect(try !plan(.incremental, masters: true).mastersLoudness)
+            // A stream has the fixed gain in place of the mastering, and the same option turns it off.
+            #expect(try plan(.incremental).appliesStreamGain)
+            #expect(try plan(.incremental, masters: true).appliesStreamGain)
+            #expect(try !plan(.incremental, masters: false).appliesStreamGain)
+            // A file never has the gain of a stream.
+            #expect(try !plan(.whole).appliesStreamGain)
+            #expect(try !plan(.whole, masters: false).appliesStreamGain)
         }
 
         /// The synthesizer joins the sentences that wait in a text in pieces, up to the limit of a whole text.

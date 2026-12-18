@@ -13,9 +13,11 @@
             static let text = "The cat sat. The hat sat. That mat. The cat sat on the mat. That hat. The mat. The cat."
 
             /// A plan with two sampling steps, so that the small model's runs are short.
-            private func plan(_ text: String = text) throws -> CaramelPlan {
+            ///
+            /// - Parameter masters: The value of `mastersLoudness`. With `false`, a stream has no gain.
+            private func plan(_ text: String = text, masters: Bool? = nil) throws -> CaramelPlan {
                 var options = SynthesisOptions()
-                options[custom: CaramelSpeechSynthesisModel.self] = .init(steps: 2)
+                options[custom: CaramelSpeechSynthesisModel.self] = .init(steps: 2, mastersLoudness: masters)
                 return try CaramelPlan(
                     request: SpeechSynthesisRequest(text: SpeechText(text), options: options),
                     capabilities: CaramelSpeechSynthesisModel().capabilities
@@ -55,9 +57,11 @@
             /// The pieces, one after the other, are the samples of the sentences' runs in order.
             ///
             /// Pieces in another order have the same length, spectrum, and level, so the test compares samples.
+            /// The stream has no gain, so the samples are the vocoder's.
             @Test func executorReturnsThePiecesOfTheRunsInOrder() async throws {
                 let runtime = try await CaramelTiny.runtime()
-                let plan = try plan()
+                let plan = try plan(masters: false)
+                #expect(!plan.appliesStreamGain)
                 let pieces = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: plan))
                     .map { $0.channels[0] }
                 let direct = try await runtime.directSamples(of: plan)
@@ -73,6 +77,44 @@
                 var exchanged = pieces
                 exchanged.swapAt(index, index + 1)
                 #expect(CaramelRuntime.relativeDifference(Array(exchanged.joined()), direct) > 0.1)
+            }
+
+            /// A stream has the fixed gain and the limiter, over the runs of the request as one signal.
+            /// With `mastersLoudness` off, it has the vocoder's samples.
+            @Test func streamHasTheGainAndTheLimiterUnlessMasteringIsOff() async throws {
+                let runtime = try await CaramelTiny.runtime()
+                let plan = try plan()
+                #expect(plan.appliesStreamGain && plan.segments.count == 3)
+                let direct = try await runtime.directSamples(of: plan)
+                func joined(_ pieces: [AudioSamples]) -> [Float] { Array(pieces.map { $0.channels[0] }.joined()) }
+
+                // With the package's gain, the small model's audio stays under the ceiling: it has the gain only.
+                var level = CaramelStreamLevel(sampleRate: runtime.sampleRate)
+                let pieces = try await collect(CaramelSpeechExecutor(runtime: runtime, plan: plan))
+                #expect(CaramelRuntime.relativeDifference(joined(pieces), level.apply(to: direct)) <= 1e-3)
+                #expect(CaramelRuntime.relativeDifference(joined(pieces), direct) > 1)
+
+                // A gain that puts the peaks at four times the ceiling makes the limiter work in every run,
+                // so the test sees the limiter's state go from one piece to the next.
+                let peak = Double(direct.reduce(0) { max($0, abs($1)) })
+                let gain = 20 * log10(4 * Double(CaramelStreamLevel.ceiling) / peak)
+                var loud = CaramelStreamLevel(sampleRate: runtime.sampleRate, gainInDecibels: gain)
+                let expected = loud.apply(to: direct)
+                #expect(CaramelRuntime.relativeDifference(expected, direct.map { $0 * loud.gain }) > 0.5)
+                let limited = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: plan, streamGainInDecibels: gain)
+                )
+                // The limiter turns a small difference of two samples into a small difference of its gain.
+                #expect(CaramelRuntime.relativeDifference(joined(limited), expected) <= 1e-2)
+                #expect(joined(limited).allSatisfy { abs($0) <= CaramelStreamLevel.ceiling })
+                // The gain adds no sample and holds none back: the pieces have the lengths of the vocoder's.
+                #expect(limited.map(\.frameCount) == pieces.map(\.frameCount))
+
+                let plain = try await collect(
+                    CaramelSpeechExecutor(runtime: runtime, plan: try self.plan(masters: false))
+                )
+                #expect(plain.map(\.frameCount) == pieces.map(\.frameCount))
+                #expect(CaramelRuntime.relativeDifference(joined(plain), direct) <= 1e-3)
             }
 
             /// A plan for a file or one value: each run is whole.
