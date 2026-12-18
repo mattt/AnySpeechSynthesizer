@@ -11,12 +11,23 @@ struct Synthesize: CancellableCommand {
             The file has the model's own sample rate unless --sample-rate names another. \
             A model ignores an option that it does not have: the caramel model has one speed and one pitch, \
             and only the caramel model reads --tone, --seed, --steps, --takes, and --no-mastering. \
+            \(markupDiscussion)
+            """
+    )
+
+    /// The part of the help about markup. Only a build with the caramel model has the caramel markup.
+    private static var markupDiscussion: String {
+        #if MLX
+            """
             A model does not ignore markup: the system model accepts plain and ssml, the caramel model accepts \
             plain and caramel, and other markup is an error. \
             With --markup caramel, the tags <p:200>, <p:500>, and <p:900> ask the caramel model \
             for a short, a medium, or a long pause.
             """
-    )
+        #else
+            "A model does not ignore markup: the system model accepts plain and ssml, and other markup is an error."
+        #endif
+    }
 
     @Argument(help: "The text to speak. Several arguments are joined with spaces.")
     var text: [String] = []

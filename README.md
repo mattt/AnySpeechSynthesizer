@@ -583,7 +583,15 @@ Cloudy's `stream` has neither.
 
 Each run starts anew at 9 dB, because the level of one run says little about the level of the next:
 in a test, a gain that kept the level of the run before gave a wider spread than a fresh start.
-The limiter carries on from one run to the next.
+The limiter carries on from one run to the next, for the whole stream.
+When the text arrives in pieces, the stream is every run of the text,
+so a loud end of one sentence still holds down the start of the next sentence.
+
+The limit of -1.35 dB is for the model's own samples at 48 kHz.
+The synthesizer applies `volume` and converts to another sample rate after the limiter,
+and a conversion can give peaks that are a little over the limit:
+when the limited audio of the 72 streams below was converted to 44.1 kHz with the fixed gain of 9 dB,
+the highest peak was 0.881 (-1.1 dBFS), which is still under full scale.
 
 These are the values of 72 streams with 7 steps (6 texts, both voices, and the six tones),
 each of which is one run of 2 to 8 seconds, measured with a release build on 2026-12-18:
@@ -612,7 +620,12 @@ and the medians of the six tones were within 3.2 dB of each other.
 The vocoder's peaks are about 20 dB over its level, with a median peak of -5.1 dBFS,
 so the limiter works in most streams.
 
+An earlier version gave a stream and playback the vocoder's own level.
+A stream and playback now have the gain and the limiter by default,
+so they are about 7.5 dB louder in the median than before.
+
 Set `mastersLoudness` to `false` for audio at the vocoder's own level,
+which is the level of the earlier version,
 for example when your app has its own loudness processing.
 A file then has the chosen take without the mastering,
 and a stream or playback has neither the gain nor the limiter:
@@ -668,6 +681,9 @@ which is until 30 seconds after the last request is released.
 The model also clears the cache after each request, which frees the cached buffers of other MLX code.
 
 Your app, or another package, can change the same setting, and nothing coordinates the changes.
+The cases below are for a limit that was over 256 MiB when the weights loaded.
+Only then does the model remember a limit and put it back;
+with a limit of 256 MiB or less at that time, the model sets nothing at the load and at the release.
 The limit after the release depends on the order of the changes:
 
 - A limit that your app sets while the weights are loaded stays after the release,

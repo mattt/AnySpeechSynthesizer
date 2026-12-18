@@ -106,12 +106,15 @@
     /// and moves the gain toward the loudness of a mastered file, by 3 dB in a second at most,
     /// and within 3 to 21 dB. A pause does not move the gain.
     /// Neither the gain nor the limiter reads a sample ahead, so the first audio is not later.
+    /// The limiter carries on through every run of one stream, also when the text arrives in pieces.
+    /// The limit is for the model's samples at 48 kHz: the synthesizer applies the volume
+    /// and converts to another sample rate after the limiter, and a conversion can give peaks a little over the limit.
     /// With them, those streams were from -25.6 to -14.2 LUFS, with a median of -16.4.
     /// The gain makes runs more alike, but not equal as the mastering does for files:
     /// it is slow, so that a listener does not hear the level move, and a short run ends before the gain arrives.
-    /// Cloudy's `stream` has no such gain.
+    /// Cloudy's `stream` has no such gain, and an earlier version of this model had none.
     /// With ``CustomSynthesisOptions/mastersLoudness`` set to `false`,
-    /// a stream or playback also has the vocoder's own level.
+    /// a stream or playback also has the vocoder's own level, as in that version.
     ///
     /// ## What this version does not do
     ///
@@ -144,6 +147,9 @@
     /// which frees the cached buffers of other MLX code. That code then allocates them again; its results are the same.
     ///
     /// The app, or another package, can change the same setting, and nothing coordinates the changes.
+    /// The cases below are for a limit that was over 256 MiB when the weights loaded.
+    /// Only then does the model remember a limit and put it back; with a limit of 256 MiB or less at that time,
+    /// the model sets nothing at the load and at the release.
     /// The limit after the release then depends on the order of the changes:
     ///
     /// - A limit that the app sets while the weights are loaded stays after the release,
@@ -288,9 +294,11 @@
             /// brings it to about -16 LUFS, and limits its peaks to -1.35 dB, as Cloudy's `generate` does.
             /// For a stream or playback, which cannot wait for the whole run,
             /// the model gives each run a gain that starts at 9 dB and follows the loudness of the run slowly,
-            /// and it limits the peaks to -1.35 dB.
+            /// and it limits the peaks of its samples at 48 kHz to -1.35 dB, before the volume
+            /// and before a conversion to another sample rate.
             /// With `false`, the audio has the vocoder's own level in each case:
-            /// a file has the chosen take as it is, and a stream has no gain and no limiter.
+            /// a file has the chosen take as it is, and a stream has no gain and no limiter,
+            /// which was the level of a stream before the model had them.
             /// Use `false` when your app has its own loudness processing.
             /// The default of `nil` is `true`.
             public var mastersLoudness: Bool?
@@ -443,6 +451,14 @@
         ///   and a language that is not English,
         ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a custom option that is out of range.
         public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            try await makeExecutor(for: request, streamState: CaramelStreamState())
+        }
+
+        /// Makes an executor that goes on with the limiter of the stream's executor before it.
+        func makeExecutor(
+            for request: SpeechSynthesisRequest,
+            streamState: CaramelStreamState
+        ) async throws -> any SpeechSynthesisExecutor {
             let plan = try CaramelPlan(request: request, capabilities: capabilities)
             switch availability {
             case .available:
@@ -458,7 +474,7 @@
                 contentsOf: store.directory(for: checkpoint),
                 identities: identities
             )
-            return CaramelSpeechExecutor(runtime: runtime, plan: plan)
+            return CaramelSpeechExecutor(runtime: runtime, plan: plan, streamState: streamState)
         }
 
         private var missingAssetsError: SpeechSynthesisError {
@@ -638,6 +654,22 @@
                 }
             }
             return runs
+        }
+    }
+
+    extension CaramelSpeechSynthesisModel: StreamStateModel {
+        /// The gain and the limiter of one stream, which every executor of the stream uses.
+        func makeStreamState() -> any Sendable { CaramelStreamState() }
+
+        func makeExecutor(
+            for request: SpeechSynthesisRequest,
+            streamState: any Sendable
+        ) async throws -> any SpeechSynthesisExecutor {
+            // The pipeline returns the value that this model made.
+            try await makeExecutor(
+                for: request,
+                streamState: streamState as? CaramelStreamState ?? CaramelStreamState()
+            )
         }
     }
 

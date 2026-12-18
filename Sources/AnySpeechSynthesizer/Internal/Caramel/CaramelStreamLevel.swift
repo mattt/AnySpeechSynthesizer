@@ -1,5 +1,6 @@
 #if MLX
     import Foundation
+    import Synchronization
 
     /// The level of a stream or playback: a gain that follows the loudness of each run slowly,
     /// and a limiter for the peaks.
@@ -269,6 +270,32 @@
             // The factor is computed again for each block, so that the products of a block do not add up.
             factor = pow(10, gainInDecibels / 20)
             ratio = pow(10, blockChange / (20 * Double(blockLength)))
+        }
+    }
+
+    /// The gain and the limiter of one stream, which the executors of the stream use one after the other.
+    ///
+    /// A text that arrives in pieces has a new executor for each run of sentences, and their audio is one stream.
+    /// The limiter's gain recovers over the samples of the stream, so it must go from one executor to the next:
+    /// with a limiter of its own, an executor that follows a loud end would start louder than the stream allows.
+    final class CaramelStreamState: Sendable {
+        private let level = Mutex<CaramelStreamLevel?>(nil)
+
+        /// Makes the level of the stream, unless an executor before made it.
+        func makeLevel(sampleRate: Double, gainInDecibels: Double) {
+            level.withLock { level in
+                if level == nil { level = CaramelStreamLevel(sampleRate: sampleRate, gainInDecibels: gainInDecibels) }
+            }
+        }
+
+        /// Reads and changes the level of the stream.
+        ///
+        /// - Returns: The result of the function, or `nil` when the stream has no level.
+        func withLevel<Result>(_ body: (inout CaramelStreamLevel) -> Result) -> Result? {
+            level.withLock { level in
+                guard level != nil else { return nil }
+                return body(&level!)
+            }
         }
     }
 #endif

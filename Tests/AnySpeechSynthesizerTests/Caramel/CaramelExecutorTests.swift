@@ -145,6 +145,52 @@
                 #expect(CaramelRuntime.relativeDifference(joined(plain), direct) <= 1e-3)
             }
 
+            /// Two executors of one stream, one after the other, give the audio of one pass of the limiter.
+            ///
+            /// The first executor ends with loud audio, which the limiter holds down.
+            /// The limiter's gain goes on into the audio of the second executor, as in one executor.
+            /// With a limiter of its own, the second executor would start with more gain.
+            @Test func executorsOfOneStreamShareTheLimiter() async throws {
+                let runtime = try await CaramelTiny.runtime(vocoderRates: [8, 10])
+                let plans = [try plan("The cat sat on the mat. That hat sat."), try plan("The mat. The cat.")]
+                #expect(plans.allSatisfy { $0.segments.count == 1 && $0.appliesStreamGain })
+                var runs: [[Float]] = []
+                for plan in plans { runs += try await runtime.directRuns(of: plan) }
+                let peak = Double(runs.joined().reduce(0) { max($0, abs($1)) })
+                let gain = 20 * log10(4 * Double(CaramelStreamLevel.ceiling) / peak)
+
+                let state = CaramelStreamState()
+                var stream: [Float] = []
+                for plan in plans {
+                    let executor = CaramelSpeechExecutor(
+                        runtime: runtime,
+                        plan: plan,
+                        streamState: state,
+                        streamGainInDecibels: gain
+                    )
+                    stream += try await collect(executor).flatMap { $0.channels[0] }
+                }
+                // One pass over both runs, against a pass for each run.
+                let continuous = leveled(runs, gain: gain)
+                let separate = runs.flatMap { leveled([$0], gain: gain) }
+                let difference = CaramelRuntime.relativeDifference(stream, continuous)
+                #expect(difference <= 2e-3, "\(difference)")
+                // The two differ where the second run starts: there, the separate limiter has its full gain.
+                let start = runs[0].count
+                let atStart = zip(continuous[start...].prefix(480), separate[start...].prefix(480))
+                    .reduce(Float(0)) { max($0, abs($1.0 - $1.1)) }
+                #expect(atStart > 0.02, "\(atStart)")
+                #expect(CaramelRuntime.relativeDifference(stream, separate) > 10 * max(difference, 1e-3))
+
+                // Executors with states of their own are two streams.
+                var apart: [Float] = []
+                for plan in plans {
+                    let executor = CaramelSpeechExecutor(runtime: runtime, plan: plan, streamGainInDecibels: gain)
+                    apart += try await collect(executor).flatMap { $0.channels[0] }
+                }
+                #expect(CaramelRuntime.relativeDifference(apart, separate) <= 2e-3)
+            }
+
             /// A plan for a file or one value: each run is whole.
             private func wholePlan(
                 _ text: String = text,

@@ -427,9 +427,12 @@
         /// are one run, which has the samples of a stream of their text.
         @Test func textThatArrivesDuringARunIsOneRunOfTheModel() async throws {
             let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            /// The samples of a text's stream at the vocoder's own level.
             func samples(of text: String) async throws -> [Float] {
+                var options = SynthesisOptions()
+                options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
                 var samples: [Float] = []
-                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text)) {
+                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text), options: options) {
                     samples += audio.samples.channels[0]
                 }
                 return samples
@@ -468,7 +471,14 @@
                     try await TestAudio.wait { events.value.last == .ended }
                 }
             }
-            let expected = try await samples(of: first) + samples(of: rest)
+            // The stream has one gain and one limiter for both runs: the gain starts anew with the second run,
+            // and the limiter goes on. So the expected audio is one pass over the two runs without the gain.
+            var level = CaramelStreamLevel(sampleRate: 48_000)
+            var expected: [Float] = []
+            for run in [try await samples(of: first), try await samples(of: rest)] {
+                level.startRun()
+                expected += level.apply(to: run)
+            }
             #expect(pieces.count == expected.count)
             let difference = CaramelRuntime.relativeDifference(pieces, expected)
             print("parity: text in pieces against the two runs: \(pieces.count) samples, difference \(difference)")

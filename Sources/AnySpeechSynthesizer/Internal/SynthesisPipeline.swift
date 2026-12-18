@@ -6,7 +6,7 @@ import AVFoundation
 /// A text that arrives in pieces has one executor for each segment of a ``SentenceSplitter``, one after the other,
 /// or for a ``SentenceJoiningModel`` one executor for the segments that wait together.
 /// All the executors share one timeline, so the positions of the frames and of the word markers
-/// continue from one segment to the next.
+/// continue from one segment to the next. The executors of a ``StreamStateModel`` also share a state.
 ///
 /// The pipeline applies the options that are the package's work,
 /// which are the volume and the sample rate, and counts the frames.
@@ -22,6 +22,28 @@ import AVFoundation
 protocol SentenceJoiningModel {
     /// The most sentences of one run.
     var maximumSentencesPerRun: Int { get }
+}
+
+/// A model whose executors of one stream share a state.
+///
+/// A text that arrives in pieces has several executors, one after the other, and their audio is one stream.
+/// A model that processes its audio with a memory, such as a limiter, keeps that memory in the state,
+/// so that the audio does not change where one executor follows another.
+/// The pipeline makes one state for each stream, when the stream's first executor is needed,
+/// and gives it to every executor of that stream.
+protocol StreamStateModel {
+    /// Makes the state of one stream.
+    func makeStreamState() -> any Sendable
+
+    /// Makes an executor that reads and changes the state of its stream.
+    ///
+    /// - Parameters:
+    ///   - request: The text, the voice, and the options of the run.
+    ///   - streamState: The value that ``makeStreamState()`` returned for the stream.
+    func makeExecutor(
+        for request: SpeechSynthesisRequest,
+        streamState: any Sendable
+    ) async throws -> any SpeechSynthesisExecutor
 }
 
 struct SynthesisPipeline {
@@ -57,6 +79,8 @@ struct SynthesisPipeline {
     private var hasText = false
 
     private var executor: (any SpeechSynthesisExecutor)?
+    /// The state that the executors of a ``StreamStateModel`` share, from the first executor on.
+    private var streamState: (any Sendable)?
     private var isFinished = false
     /// Whether the executor has returned its last piece.
     private var inputIsEnded = false
@@ -225,7 +249,13 @@ struct SynthesisPipeline {
                     textLength = segment.text.string.utf16.count
                     executorStart = inputDuration
                     runFrameCount = 0
-                    self.executor = try await model.makeExecutor(for: request)
+                    if let model = model as? any StreamStateModel {
+                        let state = streamState ?? model.makeStreamState()
+                        streamState = state
+                        self.executor = try await model.makeExecutor(for: request, streamState: state)
+                    } else {
+                        self.executor = try await model.makeExecutor(for: request)
+                    }
                     continue
                 }
                 let samples: AudioSamples?

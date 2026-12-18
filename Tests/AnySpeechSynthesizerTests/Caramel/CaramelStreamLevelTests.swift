@@ -77,6 +77,31 @@
             #expect(pieces.limiterGain == whole.limiterGain)
         }
 
+        /// The gain, the ceiling, and the release time are the same at another sample rate.
+        @Test(arguments: [24_000.0, 44_100.0])
+        func gainCeilingAndReleaseAreTheSameAtAnotherSampleRate(sampleRate: Double) {
+            func tone(peak: Float, count: Int) -> [Float] {
+                (0 ..< count).map { peak * Float(sin(2 * Double.pi * 220 * Double($0) / sampleRate)) }
+            }
+            var quiet = CaramelStreamLevel(sampleRate: sampleRate, isAutomatic: false)
+            let input = tone(peak: 0.9 * CaramelStreamLevel.ceiling / quiet.gain, count: Int(sampleRate / 10))
+            #expect(quiet.apply(to: input) == input.map { $0 * quiet.gain })
+            #expect(abs(20 * log10(Double(quiet.gain)) - CaramelStreamLevel.gainInDecibels) < 1e-4)
+
+            var loud = CaramelStreamLevel(sampleRate: sampleRate, isAutomatic: false)
+            let output = loud.apply(to: [0.5] + tone(peak: 0.8, count: Int(sampleRate / 5)))
+            #expect(output.allSatisfy { abs($0) <= CaramelStreamLevel.ceiling })
+            #expect(abs(output[0] - CaramelStreamLevel.ceiling) < 1e-6)
+
+            // After one release time, 63% of the reduction is back: the time is in seconds, not in samples.
+            var level = CaramelStreamLevel(sampleRate: sampleRate, isAutomatic: false)
+            _ = level.apply(to: [1])
+            let lowered = level.limiterGain
+            _ = level.apply(to: [Float](repeating: 0, count: Int(CaramelStreamLevel.releaseTime * sampleRate)))
+            let recovered = (level.limiterGain - lowered) / (1 - lowered)
+            #expect(abs(recovered - 0.632) < 0.01, "\(recovered)")
+        }
+
         /// A gain of zero decibels changes only the samples over the ceiling.
         @Test func otherGainIsApplied() {
             var level = CaramelStreamLevel(sampleRate: Self.sampleRate, gainInDecibels: 0, isAutomatic: false)
@@ -231,6 +256,47 @@
             }
             #expect(output == expected)
             #expect(pieces.currentGainInDecibels == whole.currentGainInDecibels)
+        }
+
+        /// The automatic gain has the same speed, limits, and target at another sample rate.
+        @Test(arguments: [24_000.0, 44_100.0])
+        func automaticGainIsTheSameAtAnotherSampleRate(sampleRate: Double) {
+            func tone(peak: Float, seconds: Double) -> [Float] {
+                (0 ..< Int(seconds * sampleRate)).map {
+                    peak * Float(sin(2 * Double.pi * 220 * Double($0) / sampleRate))
+                }
+            }
+            /// The gain at each tenth of a second of a signal, in decibels, and the output.
+            func gains(_ level: inout CaramelStreamLevel, _ input: [Float]) -> (gains: [Double], output: [Float]) {
+                let step = Int(sampleRate / 10)
+                var gains: [Double] = []
+                var output: [Float] = []
+                for start in stride(from: 0, to: input.count, by: step) {
+                    gains.append(level.currentGainInDecibels)
+                    output += level.apply(to: Array(input[start ..< min(start + step, input.count)]))
+                }
+                gains.append(level.currentGainInDecibels)
+                return (gains, output)
+            }
+            let rate = CaramelAutomaticGain.maximumRate
+            let start = CaramelStreamLevel.gainInDecibels
+
+            // A quiet tone: the gain rises at the greatest rate, which is in decibels for each second.
+            var quiet = CaramelStreamLevel(sampleRate: sampleRate)
+            let rising = gains(&quiet, tone(peak: 0.001, seconds: 8)).gains
+            #expect(rising[0] == start)
+            #expect(rising[10] > start + 1 && rising[10] <= start + rate + 1e-6, "\(rising[10])")
+            #expect(zip(rising, rising.dropFirst(10)).allSatisfy { abs($1 - $0) <= rate + 1e-6 })
+            #expect(abs(rising[rising.count - 1] - CaramelAutomaticGain.gainRange.upperBound) < 0.1)
+
+            // A steady tone comes to the target loudness, as at the model's rate.
+            var level = CaramelStreamLevel(sampleRate: sampleRate)
+            let (steady, output) = gains(&level, tone(peak: 0.0535, seconds: 12))
+            let last = Array(output[(output.count - Int(2 * sampleRate))...])
+            let loudness = CaramelSignal.integratedLoudness(last.map(Double.init), sampleRate: sampleRate)
+            #expect(abs(loudness - CaramelAutomaticGain.targetLoudness) < 0.6, "\(loudness) LUFS")
+            #expect(abs(steady[steady.count - 1] - 14) < 1, "\(steady[steady.count - 1]) dB")
+            #expect(level.limiterGain == 1)
         }
 
         /// Without the automatic gain, every sample has the fixed gain.
