@@ -523,6 +523,28 @@
                 #expect(!pieces.isEmpty)
             }
 
+            /// A call in a cancelled task throws, and an error ends the executor's turn.
+            /// The next run can then start while the executor that failed still exists.
+            @Test func cancelledReadEndsTheTurnOfAnExecutorThatIsKept() async throws {
+                let runtime = try await CaramelTiny.runtime()
+                let executor = CaramelSpeechExecutor(runtime: runtime, plan: try plan())
+                #expect(try await executor.next() != nil)
+                #expect(runtime.admission.isBusy)
+                let cancelled = Task {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return try await executor.next()
+                }
+                await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+                #expect(!runtime.admission.isBusy)
+
+                let second = CaramelSpeechExecutor(runtime: runtime, plan: try plan("The cat sat."))
+                let pieces = try await TestAudio.result(of: Task { try await collect(second) }).get()
+                #expect(!pieces.isEmpty)
+                // The executor that failed has ended: it returns no more audio, and it takes no new turn.
+                #expect(try await executor.next() == nil)
+                #expect(!runtime.admission.isBusy)
+            }
+
             /// A second executor waits for the first to end its run, and a waiting executor can be cancelled.
             @Test func runtimeAdmitsOneRunAtATime() async throws {
                 let runtime = try await CaramelTiny.runtime()
