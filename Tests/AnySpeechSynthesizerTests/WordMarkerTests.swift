@@ -139,6 +139,56 @@ struct WordMarkerTests {
         #expect(try await synthesizer.synthesize("One two.").wordMarkers == expected[0])
     }
 
+    /// The converter returns the audio of one long piece in several blocks.
+    /// The first block does not leave before the call that can report the marker of its first word.
+    @Test(arguments: [0, 1])
+    func aMarkerThatTheModelReportsOneCallLateIsInThePieceOfItsFrameAtAnotherRate(
+        callsWithoutMarkers: Int
+    ) async throws {
+        var model = FakeModel(pieceCount: 1, pieceLength: 96_000, sampleRate: 24_000)
+        model.markers = [
+            [],
+            [
+                SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0),
+                SpeechSynthesisWordMarker(textRange: 4 ..< 7, time: 3.5),
+            ],
+        ]
+        model.callsWithoutMarkers = callsWithoutMarkers
+        var options = SynthesisOptions()
+        options.sampleRate = 48_000
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: "One two.", options: options)
+        let pieces = try await TestAudio.collect(stream)
+        #expect(pieces.count > 2)
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.map(\.framePosition) == [0, 168_000])
+        for piece in pieces {
+            let frames = piece.framePosition ..< piece.framePosition + Int64(piece.samples.frameCount)
+            #expect(piece.wordMarkers?.allSatisfy { frames.contains($0.framePosition) } == true)
+        }
+    }
+
+    /// A call that returns no frames can report the marker of the audio before it.
+    /// That audio does not wait for a later call, which can take a long time.
+    @Test(arguments: [0, 1])
+    func aPieceDoesNotWaitForMoreAudioAfterTheCallThatCanReportItsMarker(
+        callsWithoutMarkers: Int
+    ) async throws {
+        var model = FakeModel(pieceCount: 2, pieceLength: 1_000, sampleRate: 24_000)
+        model.pieces.insert(AudioSamples([], sampleRate: 24_000), at: 1)
+        model.markers = [[], [SpeechSynthesisWordMarker(textRange: 0 ..< 3, time: 0)]]
+        model.callsWithoutMarkers = callsWithoutMarkers
+        // The third call does not return.
+        model.blocksAfter = 2
+        let synthesizer = SpeechSynthesizer(model: model)
+        let task = Task {
+            var iterator = synthesizer.streamSynthesis(of: "One two.").makeAsyncIterator()
+            return try await iterator.next()
+        }
+        let first = try await TestAudio.result(of: task).get()
+        #expect(first?.samples.frameCount == 1_000)
+        #expect(first?.wordMarkers == [Marker(textRange: 0 ..< 3, framePosition: 0)])
+    }
+
     /// An executor that can report markers later, and reports none, gives the audio with no markers.
     @Test func anExecutorThatReportsNoMarkerAfterAllGivesNone() async throws {
         var model = FakeModel()

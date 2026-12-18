@@ -125,8 +125,11 @@ struct SynthesisPipeline {
     private var mayGiveMarkers = false
     /// The markers that are not in a returned piece yet, with their times in the whole speech.
     private var markers: [SpeechSynthesisWordMarker] = []
-    /// The newest piece, which waits for the markers that an engine reports after the audio.
-    /// A run without markers, of an executor that cannot give them later, holds no piece.
+    /// The newest audio of the executor, which waits for the markers that the next call can report.
+    /// The pipeline converts it after that call, so each piece of its audio has those markers.
+    /// A run without markers, of an executor that cannot give them later, holds no audio.
+    private var heldInput: AudioSamples?
+    /// The newest piece of an executor that has ended, which waits to learn whether it is the last.
     private var held: SynthesizedAudio?
     /// Whether the current executor has ended, and the pieces of its audio are still to return.
     private var runIsEnding = false
@@ -297,6 +300,7 @@ struct SynthesisPipeline {
                     // The audio from before the error is valid. Return all of it, then throw the error.
                     self.executor = nil
                     runError = error
+                    try feedHeldInput()
                     try timeline?.finishRun()
                     runIsEnding = true
                     continue
@@ -330,18 +334,25 @@ struct SynthesisPipeline {
                     }
                     // The next segment can arrive much later, so the audio of this one does not wait for it:
                     // the converter returns the frames that it keeps for the input that follows.
+                    try feedHeldInput()
                     try timeline?.finishRun()
                     runIsEnding = true
                     continue
                 }
                 try check(samples)
+                // This call has reported the markers of the audio before it, also when it returns no frames.
+                try feedHeldInput()
                 guard samples.frameCount > 0 else { continue }
                 if let volume = template.options.volume, volume != 1 {
                     samples.scale(by: Float(volume))
                 }
                 inputDuration += Double(samples.frameCount) / samples.sampleRate
                 runFrameCount += samples.frameCount
-                try timeline?.feed(samples)
+                if givesMarkers || mayGiveMarkers {
+                    heldInput = samples
+                } else {
+                    try timeline?.feed(samples)
+                }
             }
         } catch {
             // A failure is the end of the run.
@@ -356,20 +367,30 @@ struct SynthesisPipeline {
     private mutating func finish() {
         isFinished = true
         executor = nil
+        heldInput = nil
         readAhead?.cancel()
         readAhead = nil
         makeReader = nil
         timeline = nil
     }
 
+    /// Gives the converter the audio that waited for the markers of the next call.
+    private mutating func feedHeldInput() throws {
+        guard let samples = heldInput else { return }
+        heldInput = nil
+        try timeline?.feed(samples)
+    }
+
     /// Wraps samples in the output's format at the stream's position, and returns the piece that is ready.
     ///
-    /// A run with markers, or of an executor that can give markers later, returns the piece before this one,
-    /// because the engine can report a marker just after the audio of its word.
+    /// The executor has reported the markers of the audio that the converter has, so a piece has its markers.
+    /// After the end of an executor with markers, the function returns the piece before this one,
+    /// because the last piece also gets the markers after the end of the audio.
     private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio? {
         let audio = SynthesizedAudio(samples: samples, framePosition: position)
         position += AVAudioFramePosition(samples.frameCount)
         guard givesMarkers || mayGiveMarkers else { return audio }
+        guard runIsEnding else { return release(audio, isLast: false) }
         defer { held = audio }
         return held.map { release($0, isLast: false) }
     }
