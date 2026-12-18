@@ -124,7 +124,7 @@ Whether a range includes punctuation depends on the model.
 
 `speak` and `streamSynthesis(of:)` accept plain text as it arrives,
 for example from a language model.
-Pass any `AsyncSequence` of strings.
+Pass any `Sendable` `AsyncSequence` of strings.
 
 ```swift
 let (text, continuation) = AsyncStream.makeStream(of: String.self)
@@ -142,8 +142,8 @@ Element boundaries can fall midword without affecting sentence breaks.
 A sentence is ready when the next sentence's first letter arrives or input ends.
 At line breaks, the synthesizer waits for text after the newline.
 Text of more than 300 characters with no end of a sentence
-is cut after its last space in that length,
-or at 300 characters when it has no space,
+is cut after its last whitespace in that length,
+or at 300 characters when it has none,
 and the part before the cut is ready at once.
 Sentences without letters or digits, such as a lone emoji, are skipped.
 If none remain, synthesis throws `invalidText`.
@@ -767,10 +767,11 @@ let synthesizer = SpeechSynthesizer(model: ToneModel())
 ```
 
 Your model receives each request unchanged,
-with option values already checked for range.
+with the text, the markup, and shared option values already checked.
 Use `request.validate(for:)` if callers can invoke `makeExecutor(for:)` directly.
 Ignore options you can't apply.
 Reject unknown voice identifiers and, without a voice, unsupported languages.
+Check the range of your custom options yourself.
 
 `delivery` is `incremental` for streaming and playback,
 with one executor per sentence for text in pieces.
