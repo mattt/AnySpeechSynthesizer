@@ -57,7 +57,7 @@ The system model is always included.
 With the `MLX` package trait, `CaramelSpeechSynthesisModel` runs Caramel-2 on a Mac with Apple silicon,
 after an app installs its files (2.4 GB).
 It speaks a text in runs of up to three sentences.
-A stream or playback gets one take of each run as the model makes it.
+A stream or playback gets one take of each run as the model makes it, with a gain that follows its loudness slowly.
 A file gets the best of four takes of each run, with its loudness mastered, as in Caramel-2's own code.
 The model protocol also supports hosted services.
 The synthesizer pulls audio from a ``SpeechSynthesisExecutor``,

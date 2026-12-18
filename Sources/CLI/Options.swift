@@ -8,6 +8,26 @@ enum Engine: String, CaseIterable, ExpressibleByArgument {
     #endif
 }
 
+/// The markup of the text, for the `--markup` option.
+enum Markup: String, CaseIterable, ExpressibleByArgument {
+    case plain
+    case ssml
+    #if MLX
+        case caramel
+    #endif
+
+    /// The markup of the library with the same name.
+    var value: SpeechText.Markup {
+        switch self {
+        case .plain: .plain
+        case .ssml: .ssml
+        #if MLX
+            case .caramel: .caramel
+        #endif
+        }
+    }
+}
+
 /// Options that select a speech synthesis model.
 struct ModelOptions: ParsableArguments {
     #if MLX
@@ -68,8 +88,8 @@ struct ModelOptions: ParsableArguments {
             name: .customLong("no-mastering"),
             help: ArgumentHelp(
                 """
-                Write the chosen take of the caramel model at its own level, without the loudness mastering \
-                of a file. Playback is not mastered.
+                Give the audio of the caramel model at the vocoder's own level: a file without \
+                the loudness mastering, and playback without its automatic gain and limiter.
                 """
             )
         )

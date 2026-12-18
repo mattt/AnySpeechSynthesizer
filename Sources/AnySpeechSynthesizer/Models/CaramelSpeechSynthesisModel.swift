@@ -96,8 +96,25 @@
     /// The model returns the audio of such a run as one piece, when the run is complete.
     /// Set ``CustomSynthesisOptions/takes`` to make fewer takes, which uses less time and memory,
     /// and ``CustomSynthesisOptions/mastersLoudness`` to `false` for the chosen take without the mastering.
-    /// A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
-    /// so its audio is quieter than the audio of a file.
+    ///
+    /// A stream or playback has one take, and the model cannot master it,
+    /// because the mastering measures the loudness of the whole run.
+    /// The vocoder's own level is low, and it differs from run to run:
+    /// 72 measured streams of one run each were from -37.6 to -19.0 LUFS, with a median of -23.9.
+    /// So the model gives a stream a gain and limits the peaks to -1.35 dB.
+    /// Each run starts with a gain of 9 dB. The model then measures the loudness of the run so far
+    /// and moves the gain toward the loudness of a mastered file, by 3 dB in a second at most,
+    /// and within 3 to 21 dB. A pause does not move the gain.
+    /// Neither the gain nor the limiter reads a sample ahead, so the first audio is not later.
+    /// The limiter carries on through every run of one stream, also when the text arrives in pieces.
+    /// The limit is for the model's samples at 48 kHz: the synthesizer applies the volume
+    /// and converts to another sample rate after the limiter, and a conversion can give peaks a little over the limit.
+    /// With them, those streams were from -25.6 to -14.2 LUFS, with a median of -16.4.
+    /// The gain makes runs more alike, but not equal as the mastering does for files:
+    /// it is slow, so that a listener does not hear the level move, and a short run ends before the gain arrives.
+    /// Cloudy's `stream` has no such gain, and an earlier version of this model had none.
+    /// With ``CustomSynthesisOptions/mastersLoudness`` set to `false`,
+    /// a stream or playback also has the vocoder's own level, as in that version.
     ///
     /// ## What this version does not do
     ///
@@ -114,9 +131,39 @@
     /// The weights stay loaded for 30 seconds after the last request is released,
     /// which can be later than the end of its audio,
     /// so that the sentences of a text that arrives in pieces do not each load them.
-    /// While the weights are loaded, the model limits MLX's cache of free GPU buffers to 256 MB,
-    /// unless the limit is already lower.
-    /// The limit is one setting for the process, so it also applies to other MLX code in the app during that time.
+    ///
+    /// ### The cache limit of MLX
+    ///
+    /// MLX keeps the GPU buffers that a computation frees, up to `Memory.cacheLimit`.
+    /// The limit is one setting for the whole process, and the model changes it:
+    ///
+    /// - When the weights load, the model reads the limit. If the limit is over 256 MiB,
+    ///   the model remembers it and sets 256 MiB, as Cloudy's code does. A limit of 256 MiB or less stays.
+    /// - When the weights are released, the model puts back the limit that it remembered,
+    ///   but only if the limit is still exactly 256 MiB. Then it clears the cache.
+    ///
+    /// So the limit of 256 MiB also applies to the other MLX code of the process while the weights are loaded,
+    /// which is until 30 seconds after the last request is released. The model also clears the cache after each request,
+    /// which frees the cached buffers of other MLX code. That code then allocates them again; its results are the same.
+    ///
+    /// The app, or another package, can change the same setting, and nothing coordinates the changes.
+    /// The cases below are for a limit that was over 256 MiB when the weights loaded.
+    /// Only then does the model remember a limit and put it back; with a limit of 256 MiB or less at that time,
+    /// the model sets nothing at the load and at the release.
+    /// The limit after the release then depends on the order of the changes:
+    ///
+    /// - A limit that the app sets while the weights are loaded stays after the release,
+    ///   unless it is exactly 256 MiB. The model takes that value for its own and replaces it
+    ///   with the limit that it remembered.
+    /// - When another package lowers the limit after this model, and this model's weights are released first,
+    ///   the model changes nothing. A package that puts back the limit that it found then sets 256 MiB,
+    ///   and the limit from before both is lost. It comes back only when the two release in the reverse order.
+    /// - When another package also holds the limit at 256 MiB, this model's release puts the earlier limit back
+    ///   while the other package still computes.
+    ///
+    /// An app that needs one limit for its own MLX code has two safe choices.
+    /// It can set a limit under 256 MiB, which the model never changes.
+    /// Or it can set its limit again when its own work starts, and not expect the value to stay.
     ///
     /// ## License
     ///
@@ -241,13 +288,19 @@
             /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
             public var takes: Int?
 
-            /// Whether the model masters the loudness of a file or one value.
+            /// Whether the model brings the audio to a loudness for listening.
             ///
-            /// The mastering filters the chosen take of each run, brings it to about -16 LUFS,
-            /// and limits its peaks to -1.35 dB, as Cloudy's `generate` does.
-            /// With `false`, the audio is the chosen take at the vocoder's own level, as a stream has it.
+            /// For a file or one value, the mastering filters the chosen take of each run,
+            /// brings it to about -16 LUFS, and limits its peaks to -1.35 dB, as Cloudy's `generate` does.
+            /// For a stream or playback, which cannot wait for the whole run,
+            /// the model gives each run a gain that starts at 9 dB and follows the loudness of the run slowly,
+            /// and it limits the peaks of its samples at 48 kHz to -1.35 dB, before the volume
+            /// and before a conversion to another sample rate.
+            /// With `false`, the audio has the vocoder's own level in each case:
+            /// a file has the chosen take as it is, and a stream has no gain and no limiter,
+            /// which was the level of a stream before the model had them.
+            /// Use `false` when your app has its own loudness processing.
             /// The default of `nil` is `true`.
-            /// A stream or playback is not mastered, and it ignores this value.
             public var mastersLoudness: Bool?
 
             /// Creates custom options.
@@ -257,7 +310,8 @@
             ///   - seed: The seed of the noise.
             ///   - steps: The number of sampling steps for each patch of audio.
             ///   - takes: The number of takes of each run for a file or one value.
-            ///   - mastersLoudness: Whether the model masters the loudness of a file or one value.
+            ///   - mastersLoudness: Whether the model masters the loudness of a file or one value,
+            ///     and gives a stream or playback its gain and limiter.
             public init(
                 tone: Tone? = nil,
                 seed: UInt64? = nil,
@@ -397,6 +451,14 @@
         ///   and a language that is not English,
         ///   or ``SpeechSynthesisError/Kind/unsupportedConfiguration`` for a custom option that is out of range.
         public func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            try await makeExecutor(for: request, streamState: CaramelStreamState())
+        }
+
+        /// Makes an executor that goes on with the limiter of the stream's executor before it.
+        func makeExecutor(
+            for request: SpeechSynthesisRequest,
+            streamState: CaramelStreamState
+        ) async throws -> any SpeechSynthesisExecutor {
             let plan = try CaramelPlan(request: request, capabilities: capabilities)
             switch availability {
             case .available:
@@ -412,7 +474,7 @@
                 contentsOf: store.directory(for: checkpoint),
                 identities: identities
             )
-            return CaramelSpeechExecutor(runtime: runtime, plan: plan)
+            return CaramelSpeechExecutor(runtime: runtime, plan: plan, streamState: streamState)
         }
 
         private var missingAssetsError: SpeechSynthesisError {
@@ -469,6 +531,9 @@
         var isWhole: Bool
         /// Whether the loudness of each whole run is mastered. A run in pieces is never mastered.
         var mastersLoudness: Bool
+        /// Whether a run in pieces gets the gain and the limiter of ``CaramelStreamLevel``.
+        /// A whole run never gets them. The option that turns the mastering off also turns the gain off.
+        var appliesStreamGain: Bool
 
         /// The seed of Cloudy's code.
         static let defaultSeed: UInt64 = 697
@@ -531,6 +596,7 @@
             isWhole = request.delivery == .whole
             takes = isWhole ? custom?.takes ?? Self.wholeTakes : 1
             mastersLoudness = isWhole && custom?.mastersLoudness ?? true
+            appliesStreamGain = !isWhole && custom?.mastersLoudness ?? true
 
             readsPauseTags = request.text.markup == .caramel
             segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
@@ -588,6 +654,22 @@
                 }
             }
             return runs
+        }
+    }
+
+    extension CaramelSpeechSynthesisModel: StreamStateModel {
+        /// The gain and the limiter of one stream, which every executor of the stream uses.
+        func makeStreamState() -> any Sendable { CaramelStreamState() }
+
+        func makeExecutor(
+            for request: SpeechSynthesisRequest,
+            streamState: any Sendable
+        ) async throws -> any SpeechSynthesisExecutor {
+            // The pipeline returns the value that this model made.
+            try await makeExecutor(
+                for: request,
+                streamState: streamState as? CaramelStreamState ?? CaramelStreamState()
+            )
         }
     }
 

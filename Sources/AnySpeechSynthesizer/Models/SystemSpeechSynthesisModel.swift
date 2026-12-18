@@ -51,6 +51,9 @@ import AVFoundation
 /// - **Markup.** The model accepts plain text and SSML.
 ///   The system ignores an utterance's rate and pitch for SSML,
 ///   so with SSML the model ignores these two options, also as custom options; use the `<prosody>` element.
+///   ``capabilities`` reports ``SpeechSynthesisCapabilities/adjustsRate`` and
+///   ``SpeechSynthesisCapabilities/adjustsPitch`` as `true` all the same:
+///   the two values are for the model and cannot differ by markup, and such a request gets no error.
 ///   A voice that an SSML text names in a `<voice>` element is the system's business.
 ///   On macOS 27, the system finds such a voice by its identifier, and not by a name such as Eddy.
 ///   For a value that it does not find, the system speaks with another voice and reports no error.
@@ -124,6 +127,9 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
     }
 
     /// Plain text and SSML, with rate and pitch.
+    ///
+    /// The model applies the rate and the pitch to plain text only.
+    /// For SSML text, the system ignores both, and the two values are still `true`.
     public var capabilities: SpeechSynthesisCapabilities {
         SpeechSynthesisCapabilities(markup: [.plain, .ssml], adjustsRate: true, adjustsPitch: true)
     }

@@ -219,6 +219,9 @@
         /// Python's code makes one run for a whole text. The port makes one run for each sentence,
         /// so the lengths are equal only for a text of one sentence.
         /// For a text of more sentences, the test checks the form of the stream.
+        ///
+        /// Python's `stream` has the vocoder's samples, so the stream of this test has no gain:
+        /// the comparison is before the gain of the package.
         @Test(arguments: CaramelParity.caseNames)
         func synthesizerGivesTheLengthOfPythonsRun(name: String) async throws {
             let item = try CaramelParity.item(name)
@@ -226,7 +229,8 @@
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
                 tone: CaramelSpeechSynthesisModel.Tone(named: item.tone),
                 seed: UInt64(item.seed),
-                steps: item.steps
+                steps: item.steps,
+                mastersLoudness: false
             )
             let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
             let stream = synthesizer.streamSynthesis(
@@ -257,12 +261,25 @@
                 ),
                 capabilities: CaramelSpeechSynthesisModel().capabilities
             )
-            #expect(plan.steps == item.steps)
+            #expect(plan.steps == item.steps && !plan.appliesStreamGain)
             let direct = try await CaramelFixture.installedRuntime().directSamples(of: plan)
             let order = CaramelRuntime.relativeDifference(samples, direct)
             print("parity: \(name) public stream against the runs in order: \(order)")
             #expect(order <= CaramelParity.Tolerance.sameRun)
             let segments = CaramelPlan.segments(of: item.text, keepingPauseTags: true)
+            // A text of one run is Python's run. Its audio has the limits of a whole run from Python's noise,
+            // because this run starts from the port's own noise of the same seed, which is equal.
+            let reference = try await CaramelParity.streamAudio(name)
+            if segments.count == 1, reference.count == samples.count {
+                let distance = await CaramelParity.logSpectralDistance(samples, reference)
+                let level = CaramelParity.levelDifference(samples, reference)
+                print(
+                    "parity: \(name) public stream without the gain against Python's stream: "
+                        + "log-spectral distance \(distance) dB, level difference \(level) dB"
+                )
+                #expect(distance <= CaramelParity.Tolerance.logSpectralDistance)
+                #expect(abs(level) <= CaramelParity.Tolerance.levelDifference)
+            }
             print(
                 "parity: \(name) public stream: \(frameCount) samples in \(pieceCount) pieces, \(segments.count) runs"
             )
@@ -410,9 +427,12 @@
         /// are one run, which has the samples of a stream of their text.
         @Test func textThatArrivesDuringARunIsOneRunOfTheModel() async throws {
             let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            /// The samples of a text's stream at the vocoder's own level.
             func samples(of text: String) async throws -> [Float] {
+                var options = SynthesisOptions()
+                options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
                 var samples: [Float] = []
-                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text)) {
+                for try await audio in synthesizer.streamSynthesis(of: SpeechText(text), options: options) {
                     samples += audio.samples.channels[0]
                 }
                 return samples
@@ -451,7 +471,14 @@
                     try await TestAudio.wait { events.value.last == .ended }
                 }
             }
-            let expected = try await samples(of: first) + samples(of: rest)
+            // The stream has one gain and one limiter for both runs: the gain starts anew with the second run,
+            // and the limiter goes on. So the expected audio is one pass over the two runs without the gain.
+            var level = CaramelStreamLevel(sampleRate: 48_000)
+            var expected: [Float] = []
+            for run in [try await samples(of: first), try await samples(of: rest)] {
+                level.startRun()
+                expected += level.apply(to: run)
+            }
             #expect(pieces.count == expected.count)
             let difference = CaramelRuntime.relativeDifference(pieces, expected)
             print("parity: text in pieces against the two runs: \(pieces.count) samples, difference \(difference)")
@@ -643,6 +670,12 @@
             CaramelRuntime.hold(runtime)
             let tensors = try loadArrays(url: directory.appending(path: "\(name).safetensors"))
             return (runtime, item, tensors)
+        }
+
+        /// The audio of Python's `stream` for a case, which has no gain.
+        @CaramelDevice static func streamAudio(_ name: String) async throws -> [Float] {
+            let (_, _, tensors) = try await load(name)
+            return try tensor("audio.stream", in: tensors).asArray(Float.self)
         }
 
         @CaramelDevice static func tensor(_ name: String, in tensors: [String: MLXArray]) throws -> MLXArray {

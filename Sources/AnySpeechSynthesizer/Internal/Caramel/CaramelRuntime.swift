@@ -7,7 +7,9 @@
 // the code is rewritten in Swift for MLX Swift; a run is a value that makes one patch for each call,
 // where the original has a generator; the noise comes from a key for each run and not from MLX's global state;
 // the vocoder decodes a whole take a few patches at a time, where the original decodes it in one call;
-// the code sets no memory limit; and the thread, the sharing of the loaded weights, and the queue of runs are new.
+// the code sets no memory limit; the thread, the sharing of the loaded weights, and the queue of runs are new;
+// and the pieces of a stream get a slow automatic gain and a peak limiter,
+// where the original returns the vocoder's samples.
 // See the NOTICE file.
 
 #if MLX
@@ -727,6 +729,7 @@
 
     /// Speaks the segments of one request, one after the other, and returns the audio in pieces of two patches.
     ///
+    /// The pieces have the gain and the limiter of ``CaramelStreamLevel``, unless the plan turns them off.
     /// The executor's state belongs to ``CaramelDevice``.
     /// It enters the runtime's queue with its first call and leaves it when the run ends or the executor is released,
     /// so the runtime holds the caches of one run at a time.
@@ -761,14 +764,34 @@
         private var segmentIndex = 0
         private var generation: CaramelGeneration?
         private var vocoderState: CaramelVocoder.StreamState?
+        /// The gain and the limiter of the stream, or `nil` for a plan without them.
+        /// One value serves all the runs of the stream, also those of the executors before this one and after it.
+        /// The limiter's gain goes from one run to the next, and the automatic gain starts each run anew.
+        private nonisolated let streamState: CaramelStreamState?
         private var isAdmitted = false
         private var isFinished = false
         /// The queue of this executor's calls.
         private nonisolated let calls = CaramelAdmission()
 
-        nonisolated init(runtime: CaramelRuntime, plan: CaramelPlan) {
+        /// Creates an executor.
+        ///
+        /// - Parameters:
+        ///   - streamState: The state of the stream that the executor's audio is a part of.
+        ///     The default is the state of a new stream.
+        ///   - streamGainInDecibels: The gain at the start of each run of a stream, when the state has no level yet.
+        ///     Tests pass another value.
+        nonisolated init(
+            runtime: CaramelRuntime,
+            plan: CaramelPlan,
+            streamState: CaramelStreamState = CaramelStreamState(),
+            streamGainInDecibels: Double = CaramelStreamLevel.gainInDecibels
+        ) {
             self.runtime = runtime
             self.plan = plan
+            self.streamState = plan.appliesStreamGain ? streamState : nil
+            if plan.appliesStreamGain {
+                streamState.makeLevel(sampleRate: runtime.sampleRate, gainInDecibels: streamGainInDecibels)
+            }
         }
 
         // The last owner can be on any thread. The deinitializer frees the run's caches on the thread of
@@ -809,6 +832,7 @@
                             stepCount: plan.steps
                         )
                         vocoderState = CaramelVocoder.StreamState()
+                        streamState?.withLevel { $0.startRun() }
                         try Task.checkCancellation()
                     }
                     var patches: [MLXArray] = []
@@ -818,7 +842,9 @@
                     }
                     if generation?.isFinished == true { generation = nil }
                     guard !patches.isEmpty else { continue }
-                    let samples = runtime.vocoder.decode(concatenated(patches, axis: 1), state: &vocoderState)
+                    var samples = runtime.vocoder.decode(concatenated(patches, axis: 1), state: &vocoderState)
+                    // The original's `stream` returns the vocoder's samples. The gain and the limiter are this package's.
+                    if let streamState { samples = streamState.withLevel { $0.apply(to: samples) } ?? samples }
                     return AudioSamples(samples, sampleRate: runtime.sampleRate)
                 }
             } catch {

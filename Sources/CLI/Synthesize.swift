@@ -10,9 +10,24 @@ struct Synthesize: CancellableCommand {
             The extension of the output file selects its type: wav is 16-bit, caf is exact Float32, and m4a is AAC. \
             The file has the model's own sample rate unless --sample-rate names another. \
             A model ignores an option that it does not have: the caramel model has one speed and one pitch, \
-            and only the caramel model reads --tone, --seed, --steps, --takes, and --no-mastering.
+            and only the caramel model reads --tone, --seed, --steps, --takes, and --no-mastering. \
+            \(markupDiscussion)
             """
     )
+
+    /// The part of the help about markup. Only a build with the caramel model has the caramel markup.
+    private static var markupDiscussion: String {
+        #if MLX
+            """
+            A model does not ignore markup: the system model accepts plain and ssml, the caramel model accepts \
+            plain and caramel, and other markup is an error. \
+            With --markup caramel, the tags <p:200>, <p:500>, and <p:900> ask the caramel model \
+            for a short, a medium, or a long pause.
+            """
+        #else
+            "A model does not ignore markup: the system model accepts plain and ssml, and other markup is an error."
+        #endif
+    }
 
     @Argument(help: "The text to speak. Several arguments are joined with spaces.")
     var text: [String] = []
@@ -41,8 +56,19 @@ struct Synthesize: CancellableCommand {
     @Option(help: ArgumentHelp("The sample rate of the audio, in hertz.", valueName: "hertz"))
     var sampleRate: Double?
 
-    @Flag(help: "Read the text as SSML.")
+    @Flag(help: "Read the text as SSML. The same as --markup ssml.")
     var ssml = false
+
+    @Option(
+        help: ArgumentHelp(
+            """
+            The markup of the text. The default is plain. \
+            A model that does not accept the markup gives an error.
+            """,
+            valueName: "name"
+        )
+    )
+    var markup: Markup?
 
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
@@ -50,12 +76,23 @@ struct Synthesize: CancellableCommand {
         @OptionGroup(title: "Caramel Options") var caramel: CaramelOptions
     #endif
 
+    func validate() throws {
+        if ssml, let markup, markup != .ssml {
+            throw ValidationError("--ssml and --markup \(markup.rawValue) name different markup.")
+        }
+    }
+
+    /// The markup that the options name.
+    var textMarkup: SpeechText.Markup {
+        ssml ? .ssml : markup?.value ?? .plain
+    }
+
     @concurrent func execute() async throws {
         var string = text.joined(separator: " ")
         if text.isEmpty {
             string = String(decoding: try await StandardInput.readToEnd(), as: UTF8.self)
         }
-        let speech = SpeechText(string, markup: ssml ? .ssml : .plain)
+        let speech = SpeechText(string, markup: textMarkup)
         var options = SynthesisOptions(
             rate: rate,
             pitch: pitch,

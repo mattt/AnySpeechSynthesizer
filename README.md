@@ -230,6 +230,8 @@ try await synthesizer.synthesize(chapter, to: URL(filePath: "chapter.wav"), opti
 The synthesizer applies `volume` and `sampleRate` for every model.
 Default sample rates vary by model and voice.
 Check `capabilities` for `rate` and `pitch` support.
+`adjustsRate` and `adjustsPitch` describe the model, not each request:
+the system model reports `true` for both and ignores both options for SSML text.
 Models ignore options that they can't apply,
 such as a `rate` for a model with one speed or another model's custom options.
 A value out of range causes an `unsupportedConfiguration` error.
@@ -312,10 +314,15 @@ Omit the text argument to read standard input.
 $ swift run speak "Hello, world."
 $ swift run speak "Hello, world." --output hello.wav
 $ swift run speak --voice com.apple.voice.compact.en-GB.Daniel --rate 1.2 < chapter.txt
+$ swift run speak --markup ssml '<speak>One <break time="500ms"/> two.</speak>'
 $ swift run speak voices --language en
 $ swift run speak status
 $ swift run speak prepare
 ```
+
+`--markup` names the markup of the text: `plain` (the default) or `ssml`.
+`--ssml` is the same as `--markup ssml`.
+A model that doesn't accept the markup causes an `unsupportedMarkup` error; `speak` doesn't remove the markup.
 
 `status` checks availability and `prepare` installs assets.
 If the first argument names a subcommand, `speak` runs it.
@@ -331,16 +338,23 @@ $ swift run --traits MLX speak "Hello, world." --model caramel
 $ swift run --traits MLX speak "I can't believe it." --model caramel --tone happy --seed 7 --steps 10
 $ swift run --traits MLX speak "Hello, world." --model caramel --takes 2 --output hello.wav
 $ swift run --traits MLX speak "Hello, world." --model caramel --no-mastering --output hello.wav
+$ swift run --traits MLX speak "I did. <p:500> I still can't believe it." --model caramel --markup caramel
 $ swift run --traits MLX speak voices --model caramel
 $ swift run --traits MLX speak status --model caramel
 ```
 
 `--tone` takes one of `normal`, `thinking`, `happy`, `excited`, `serious`, and `shout`;
 another name is an error.
-`--takes` sets the number of takes of each run for a file, from 1 through 4,
-and `--no-mastering` writes the chosen take without the loudness mastering.
+`--takes` sets the number of takes of each run for a file, from 1 through 4.
+`--no-mastering` gives audio at the vocoder's own level:
+a file without the loudness mastering, and playback without its automatic gain and limiter.
 Only the caramel model reads `--tone`, `--seed`, `--steps`, `--takes`, and `--no-mastering`;
 the system model ignores them.
+With `MLX` enabled, `--markup` also takes `caramel`, which is `SpeechText.caramel`:
+the tags `<p:200>`, `<p:500>`, and `<p:900>` request a short, medium, or long pause.
+Without it, the caramel model reads these characters as text.
+The caramel model doesn't accept `ssml`, and the system model doesn't accept `caramel`;
+each is an `unsupportedMarkup` error.
 Neither synthesis nor `status` downloads files.
 Run `swift run speak synthesize --help` for options.
 
@@ -385,6 +399,8 @@ gain was 0.25 for Samantha, 0.5 for Fred, and 0.16 for Eddy.
 **SSML.** The system ignores the utterance's rate and pitch,
 so `rate` and `pitch` have no effect, even as custom options.
 Use `<prosody>`.
+The model's `capabilities` still report `adjustsRate` and `adjustsPitch` as `true`,
+because the two values are true for plain text and can't differ by markup.
 
 For unknown `<voice>` identifiers, including names like Eddy,
 the system silently substitutes another voice.
@@ -499,6 +515,8 @@ The model treats a tag as a hint, not as a length in milliseconds.
 try await synthesizer.speak(.caramel("I did. <p:500> I still can't believe it."))
 ```
 
+With the `speak` command, use `--markup caramel`.
+
 The model's tokenizer also finds eleven special tokens in a text, as Cloudy's code does:
 `<unk>`, `<s>`, `</s>`, `<|im_end|>`, `<|im_start|>`, `<|tool_call|>`, `<|execute_start|>`,
 `<|execute_end|>`, `<|fim_prefix|>`, `<|fim_middle|>`, and `<|fim_suffix|>`.
@@ -545,15 +563,76 @@ try await synthesizer.synthesize("Hello, world.", to: URL(filePath: "hello.wav")
 ```
 
 `takes` is from 1 through 4. Fewer takes use less time and memory; one take is still mastered.
-Set `mastersLoudness` to `false` for the chosen take at the vocoder's own level,
-for example when your app has its own loudness processing:
+
+A stream or playback has one take, and the model can't master it,
+because the mastering measures the loudness of the whole run.
+The vocoder's own level is low, and it differs by up to 19 dB from one run to the next.
+So the model gives a stream a gain that follows the loudness of each run slowly, and then a limiter.
+Neither reads a sample ahead, so the first audio is not later.
+Cloudy's `stream` has neither.
+
+| Part | Setting |
+| --- | --- |
+| Gain at the start of each run | 9 dB |
+| Measure | The loudness of the run so far, as the loudness meter measures it: K-weighted, without the pauses |
+| Target | -14.5 LUFS before the limiter, which gives about -16 LUFS after it |
+| Speed | 3 dB in a second at most, up or down, with a smoothing time constant of 0.3 s |
+| Limits of the gain | 3 to 21 dB |
+| Start of a run | The measure is a guess with the weight of 0.5 s of speech, so the gain moves less and less as the run goes on |
+| Limiter | Peaks at -1.35 dB; it lowers its gain at the sample that would pass the limit, and recovers with a time constant of 50 ms |
+
+Each run starts anew at 9 dB, because the level of one run says little about the level of the next:
+in a test, a gain that kept the level of the run before gave a wider spread than a fresh start.
+The limiter carries on from one run to the next, for the whole stream.
+When the text arrives in pieces, the stream is every run of the text,
+so a loud end of one sentence still holds down the start of the next sentence.
+
+The limit of -1.35 dB is for the model's own samples at 48 kHz.
+The synthesizer applies `volume` and converts to another sample rate after the limiter,
+and a conversion can give peaks that are a little over the limit:
+when the limited audio of the 72 streams below was converted to 44.1 kHz with the fixed gain of 9 dB,
+the highest peak was 0.881 (-1.1 dBFS), which is still under full scale.
+
+These are the values of 72 streams with 7 steps (6 texts, both voices, and the six tones),
+each of which is one run of 2 to 8 seconds, measured with a release build on 2026-12-18:
+
+| | Vocoder's own level | Fixed gain of 9 dB and limiter | Automatic gain and limiter |
+| --- | --- | --- | --- |
+| Median loudness | -23.9 LUFS | -16.2 LUFS | -16.4 LUFS |
+| Least and greatest loudness | -37.6 and -19.0 LUFS | -28.6 and -12.8 LUFS | -25.6 and -14.2 LUFS |
+| Range | 18.6 dB | 15.9 dB | 11.4 dB |
+| Standard deviation | 3.9 dB | 3.1 dB | 2.0 dB |
+| 5th to 95th percentile | -32.2 to -19.9 LUFS | -23.2 to -13.8 LUFS | -21.7 to -14.5 LUFS |
+| Samples that the limiter lowers by more than 1 dB | | 12.0% | 10.6% |
+
+The gain never changed by more than 3.0 dB in a second.
+At the end of a stream it was from 4.5 to 18.0 dB, with a median of 9.5 dB.
+In the median stream, the gain moved 2.0 dB more than the distance from its start to its end,
+which is the part that went up and came down again; the most was 7.4 dB.
+After the mastering of a file, the same audio had a median level of -16.9 dBFS RMS,
+and the streams with the automatic gain had -17.0 dBFS RMS.
+
+The gain makes runs more alike, but not equal: only the mastering of a file does that.
+The gain is slow so that a listener does not hear the level move,
+and a quiet run of a few seconds ends before the gain arrives.
+At the vocoder's own level, the female voice was 2.9 dB quieter than the male voice in the median,
+and the medians of the six tones were within 3.2 dB of each other.
+The vocoder's peaks are about 20 dB over its level, with a median peak of -5.1 dBFS,
+so the limiter works in most streams.
+
+An earlier version gave a stream and playback the vocoder's own level.
+A stream and playback now have the gain and the limiter by default,
+so they are about 7.5 dB louder in the median than before.
+
+Set `mastersLoudness` to `false` for audio at the vocoder's own level,
+which is the level of the earlier version,
+for example when your app has its own loudness processing.
+A file then has the chosen take without the mastering,
+and a stream or playback has neither the gain nor the limiter:
 
 ```swift
 options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false)
 ```
-
-A stream or playback has one take at the vocoder's own level, as Cloudy's `stream` has,
-so it is quieter than a file of the same text.
 
 #### What this version does not do
 
@@ -590,9 +669,36 @@ for a take of 320 patches (51 s), MLX's peak was 3.0 GB in such pieces and 10.2 
 Runs share the loaded weights.
 The weights stay loaded for 30 seconds after the last request is released,
 which can be later than the end of its audio.
-While the weights are loaded, the package limits MLX's process-wide cache of freed GPU buffers
-to 256 MiB, as Cloudy's code does, unless the limit is already lower.
-It restores the previous limit afterward unless the app has set another one.
+
+**The cache limit of MLX.** MLX keeps the GPU buffers that a computation frees, up to `Memory.cacheLimit`.
+That limit is one setting for the whole process, and the model changes it.
+When the weights load and the limit is over 256 MiB, the model remembers the limit and sets 256 MiB,
+as Cloudy's code does; a limit of 256 MiB or less stays.
+When the weights are released, the model puts the remembered limit back,
+but only if the limit is still exactly 256 MiB, and it clears the cache.
+So other MLX code in your app also runs with 256 MiB while the weights are loaded,
+which is until 30 seconds after the last request is released.
+The model also clears the cache after each request, which frees the cached buffers of other MLX code.
+
+Your app, or another package, can change the same setting, and nothing coordinates the changes.
+The cases below are for a limit that was over 256 MiB when the weights loaded.
+Only then does the model remember a limit and put it back;
+with a limit of 256 MiB or less at that time, the model sets nothing at the load and at the release.
+The limit after the release depends on the order of the changes:
+
+- A limit that your app sets while the weights are loaded stays after the release,
+  unless it is exactly 256 MiB.
+  The model takes that value for its own and replaces it with the limit that it remembered.
+- If another package lowers the limit after this model, and this model's weights are released first,
+  the model changes nothing.
+  A package that puts back the limit that it found then sets 256 MiB, and the limit from before both is lost.
+  It comes back only when the two release in the reverse order.
+- If another package also holds the limit at 256 MiB,
+  this model's release puts the earlier limit back while the other package still computes.
+
+If your app needs one limit for its own MLX code,
+set a limit under 256 MiB, which the model never changes,
+or set your limit again when your own work starts.
 
 #### Parity with Cloudy's code
 
@@ -627,6 +733,8 @@ For the other text, both kept the fourth take.
 The scoring and the mastering are in float64 on the CPU, so from the same input they give Python's values.
 The tests in `CaramelSignalTests` compare the filters, the loudness meter, the scores, and the mastering
 with values from SciPy 1.15.3, NumPy 2.2.6, and pyloudnorm 0.2.0, and they need no model files.
+Python's `stream` has no gain, so the tests compare a stream with `mastersLoudness` set to `false`,
+which is the audio before the package's gain.
 
 A recognizer transcribed 10 sentences (144 words) from each implementation and voice,
 with `hear --backend apple` on 2026-12-16.
@@ -732,7 +840,8 @@ Provide any credits in `attribution`.
 - The `speak` command reads all of standard input before it starts.
 - The package compiles for iOS but hasn't run there.
 - Caramel-2 does not run on iOS or on an Intel Mac, and it is untested with less than 36 GB of memory.
-  A stream or playback has one take of each run, without the loudness mastering that a file has.
+  A stream or playback has one take of each run, with a slow automatic gain in place of the loudness mastering
+  of a file, so the loudness of its runs can differ.
   The package's tests run it with MLX Swift 0.33.1 only.
 - Tests use a controlled output for `speak`.
   Device changes on the default output are untested.

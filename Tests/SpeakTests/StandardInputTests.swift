@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import Testing
 
@@ -137,7 +138,125 @@ struct StandardInputTests {
         #expect(message.isEmpty)
     }
 
+    /// Runs the command with a text argument and an output file, and returns its status, its messages,
+    /// and the names of the files that it left.
+    private func run(_ arguments: [String]) async throws -> (status: Int32, message: String, names: [String]) {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        let (process, _, errors, exit) = try start(arguments: arguments + ["--output", output.path])
+        await waitForExit(of: process, exit)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        return (process.terminationStatus, message, try FileManager.default.contentsOfDirectory(atPath: scratch.path))
+    }
+
+    /// `--markup ssml` gives the text to the model as SSML, as `--ssml` does:
+    /// the system model refuses a text that is not an SSML document, and it speaks the same text as plain text.
+    @Test(arguments: [["--markup", "ssml"], ["--ssml"], ["--ssml", "--markup", "ssml"]])
+    func markupOptionSelectsSSML(flags: [String]) async throws {
+        let marked = try await run(["Hello, world."] + flags)
+        #expect(marked.status == 1, "\(marked.message)")
+        #expect(marked.names.isEmpty)
+        // A machine without a voice refuses the request for that reason, before the model reads the SSML.
+        withKnownIssue("The machine has no voice, so the model does not read the SSML.") {
+            #expect(marked.message == "error: The system cannot read the text as SSML.\n")
+        } when: {
+            marked.message.contains("no voice")
+        }
+
+        let plain = try await run(["Hello, world.", "--markup", "plain"])
+        withKnownIssue("The machine has no voice, so the command cannot speak.") {
+            #expect(plain.status == 0, "\(plain.message)")
+            #expect(plain.names == ["speech.wav"])
+        } when: {
+            plain.message.contains("no voice")
+        }
+    }
+
+    /// The help names Caramel-2's markup only in a build that has the caramel model.
+    @Test func helpNamesTheMarkupOfTheBuild() async throws {
+        let output = Pipe()
+        let (process, _, _, exit) = try start(arguments: ["synthesize", "--help"], output: output)
+        await waitForExit(of: process, exit)
+        #expect(process.terminationStatus == 0)
+        let help = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        #expect(help.contains("the system model accepts plain and ssml"))
+        #if MLX
+            #expect(help.contains("the caramel model accepts plain and caramel"))
+            #expect(help.contains("With --markup caramel, the tags <p:200>, <p:500>, and <p:900>"))
+        #else
+            #expect(!help.contains("--markup caramel"))
+            #expect(!help.contains("plain and caramel"))
+            #expect(!help.contains("<p:"))
+        #endif
+    }
+
+    /// A markup that is not in the list, and two options that name different markup,
+    /// are errors of the command line, before any synthesis.
+    @Test func unknownOrContradictoryMarkupIsAnError() async throws {
+        let unknown = try await run(["Hello.", "--markup", "html"])
+        #expect(unknown.status == 64, "\(unknown.message)")
+        #expect(unknown.message.contains("html"))
+        #expect(unknown.names.isEmpty)
+
+        let contradictory = try await run(["Hello.", "--ssml", "--markup", "plain"])
+        #expect(contradictory.status == 64, "\(contradictory.message)")
+        #expect(contradictory.message.contains("--ssml and --markup plain name different markup."))
+        #expect(contradictory.names.isEmpty)
+    }
+
     #if MLX
+        /// `--markup caramel` gives the text to the model with Caramel-2's markup.
+        /// A model that does not accept that markup refuses the request, as for other markup.
+        @Test func caramelMarkupIsAnErrorForTheSystemModel() async throws {
+            let result = try await run(["I did. <p:500> I still can't believe it.", "--markup", "caramel"])
+            #expect(result.status == 1, "\(result.message)")
+            #expect(result.message == "error: The model does not accept caramel markup. It accepts: plain, ssml.\n")
+            #expect(result.names.isEmpty)
+        }
+
+        /// `--no-mastering` gives a file of the caramel model at the vocoder's own level.
+        ///
+        /// The test loads Caramel-2's weights, so it runs only with `ENABLE_CARAMEL_TESTS=1`,
+        /// when the model's files are installed.
+        @Test(
+            .enabled(if: ProcessInfo.processInfo.environment["ENABLE_CARAMEL_TESTS"] == "1"),
+            .timeLimit(.minutes(5))
+        )
+        func noMasteringGivesAFileOfTheCaramelModelAtTheVocodersLevel() async throws {
+            let scratch = try makeScratch()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            /// The samples of the file that the command writes for the same text, seed, and take.
+            func samples(_ name: String, _ flags: [String]) async throws -> [Float] {
+                let output = scratch.appending(path: name)
+                let arguments = ["Hello there, my friend.", "--model", "caramel", "--seed", "7", "--takes", "1"]
+                let (process, _, errors, exit) = try start(arguments: arguments + flags + ["--output", output.path])
+                await waitForExit(of: process, exit)
+                let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                #expect(process.terminationStatus == 0, "\(message)")
+                let file = try AVAudioFile(forReading: output)
+                let buffer = try #require(
+                    AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
+                )
+                try file.read(into: buffer)
+                let channel = try #require(buffer.floatChannelData?[0])
+                return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
+            }
+            func level(_ samples: [Float]) -> Double {
+                let sum = samples.reduce(0.0) { $0 + Double($1) * Double($1) }
+                return 10 * log10(sum / Double(max(samples.count, 1)))
+            }
+            let mastered = try await samples("mastered.caf", [])
+            let plain = try await samples("plain.caf", ["--no-mastering"])
+            // The two files are the same take: the mastering changes the level, and not the length.
+            #expect(!plain.isEmpty && plain.count == mastered.count)
+            #expect(plain != mastered)
+            // The mastering brings the take to about -16 LUFS, which is over the vocoder's own level.
+            #expect(level(mastered) > level(plain) + 1, "\(level(mastered)) and \(level(plain)) dBFS")
+            #expect(abs(level(mastered) + 17) < 4, "\(level(mastered)) dBFS")
+        }
+
         /// A tone that is not one of the six is an error of the command line, before any synthesis.
         @Test func anUnknownToneIsAnError() async throws {
             let scratch = try makeScratch()

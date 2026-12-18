@@ -281,6 +281,62 @@ struct TextPiecesTests {
         }
     }
 
+    /// A model that makes a state for each stream, and records the state that each executor gets.
+    struct StatefulModel: SpeechSynthesisModel, StreamStateModel {
+        final class State: Sendable {}
+
+        var base: FakeModel
+        /// The states that the model made, and the state of each executor, in order.
+        let made = Shared<[State]>([])
+        let given = Shared<[State?]>([])
+
+        var availability: Availability<FakeModel.UnavailableReason> { base.availability }
+        var capabilities: SpeechSynthesisCapabilities { base.capabilities }
+        var attribution: String? { base.attribution }
+        func assetInstallationRequest() async throws -> AssetInstallationRequest? {
+            try await base.assetInstallationRequest()
+        }
+        func voices() async throws -> [SpeechSynthesizer.Voice] { try await base.voices() }
+        func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            given.update { $0.append(nil) }
+            return try await base.makeExecutor(for: request)
+        }
+        func makeStreamState() -> any Sendable {
+            let state = State()
+            made.update { $0.append(state) }
+            return state
+        }
+        func makeExecutor(
+            for request: SpeechSynthesisRequest,
+            streamState: any Sendable
+        ) async throws -> any SpeechSynthesisExecutor {
+            given.update { $0.append(streamState as? State) }
+            return try await base.makeExecutor(for: request)
+        }
+    }
+
+    /// The executors of one stream get one state, and another stream gets another state.
+    @Test func executorsOfOneStreamShareTheStateOfTheModel() async throws {
+        let model = StatefulModel(base: model())
+        let synthesizer = SpeechSynthesizer(model: model)
+        let text = AsyncStream<String> { continuation in
+            for piece in ["One. Two. ", "Three."] { continuation.yield(piece) }
+            continuation.finish()
+        }
+        _ = try await TestAudio.collect(synthesizer.streamSynthesis(of: text))
+        #expect(model.base.log.requests.map(\.text.string) == ["One. ", "Two. ", "Three."])
+        #expect(model.made.value.count == 1)
+        #expect(model.given.value.count == 3)
+        #expect(model.given.value.allSatisfy { $0 === model.made.value[0] })
+
+        // A text that the caller gives whole is a stream of one executor, with a state of its own.
+        _ = try await TestAudio.collect(synthesizer.streamSynthesis(of: "Four."))
+        #expect(model.made.value.count == 2)
+        #expect(model.given.value.count == 4)
+        #expect(model.given.value[3] === model.made.value[1])
+        #expect(model.made.value[0] !== model.made.value[1])
+    }
+
     @Test func sentencesThatWaitTogetherAreOneRunUpToTheLimitOfTheModel() async throws {
         let base = model()
         let joining = JoiningModel(base: base, maximumSentencesPerRun: 3)
@@ -415,14 +471,18 @@ struct TextPiecesTests {
         let gate = Gate()
         // The text gives a sentence, then empty elements without end until the test lets it go on,
         // then two sentences, and then it fails.
+        // The first empty element comes when the first run has taken its text and waits at the gate.
+        // So the number of elements that the reader asks for does not depend on which task is faster.
         let step = Shared(0)
         let goesOn = Shared(false)
+        let log = base.log
         let text = CountingText(
             base: AsyncThrowingStream(unfolding: {
                 if step.value == 0 {
                     step.value = 1
                     return "One. T"
                 }
+                while log.requests.isEmpty { try await Task.sleep(for: .milliseconds(1)) }
                 guard goesOn.value else { return "" }
                 guard step.value == 1 else { throw TextError() }
                 step.value = 2
@@ -436,14 +496,15 @@ struct TextPiecesTests {
 
         // During the first run, the reader asks for a few elements that are empty, and then it waits.
         // It has read the 6 code units of the first element only.
-        try await TestAudio.wait(for: .seconds(2)) {
-            base.log.requests.count == 1 && events.value.last == .suspended(read: 6)
+        // The wait has no short limit of time: the reader comes to this state however slow the machine is.
+        let limit = TextReadAhead.maximumEmptyReads
+        try await TestAudio.wait(for: .seconds(60)) {
+            text.requests.value == 1 + limit && events.value.last == .suspended(read: 6)
         }
         let asked = text.requests.value
-        // The count of empty elements starts again when the first run takes its text,
-        // so the reader can have read some of them before.
-        let limit = TextReadAhead.maximumEmptyReads
-        #expect(asked >= 1 + limit && asked <= 1 + 2 * limit, "\(asked)")
+        #expect(base.log.requests.count == 1)
+        #expect(asked == 1 + limit, "\(asked)")
+        #expect(events.value == [.suspended(read: 6)])
 
         // The run ends, and the pipeline waits for text. The reader then reads until it has text.
         goesOn.value = true
@@ -479,7 +540,7 @@ struct TextPiecesTests {
 
         // Two sentences become complete while the model speaks. The third request says that the reader has them.
         continuation.yield("wo. Three. Fo")
-        try await TestAudio.wait(for: .seconds(2)) { text.requests.value == 3 }
+        try await TestAudio.wait(for: .seconds(60)) { text.requests.value == 3 }
         #expect(base.log.requests.count == 1)
         gate.open()
         try await TestAudio.wait { base.log.requests.count >= 2 }
@@ -526,7 +587,7 @@ struct TextPiecesTests {
         // The text gives its elements at once, so the first run has one to three of them.
         // During the run, the reader stops when it has 600 code units after the text of the run.
         // The reader then waits, so it asks for no more text.
-        try await TestAudio.wait(for: .seconds(2)) {
+        try await TestAudio.wait(for: .seconds(60)) {
             counts().taken > 0 && events.value.last == .suspended(read: counts().taken + 600)
         }
         #expect(base.log.requests.count == 1)
@@ -577,7 +638,7 @@ struct TextPiecesTests {
         // The text fails while the model speaks the first run, and the reader keeps the error.
         continuation.yield("wo. Three. Fo")
         continuation.finish(throwing: TextError())
-        try await TestAudio.wait(for: .seconds(2)) { events.value.last == .ended }
+        try await TestAudio.wait(for: .seconds(60)) { events.value.last == .ended }
         #expect(text.requests.value == 3)
         gate.open()
         let result = await TestAudio.result(of: reader)
@@ -604,7 +665,7 @@ struct TextPiecesTests {
         let result = await TestAudio.result(of: reader)
         #expect(throws: CancellationError.self) { try result.get() }
         // The wait for the next element ends, because the task that reads the text is cancelled too.
-        try await TestAudio.wait(for: .seconds(2)) { isTerminated.value }
+        try await TestAudio.wait(for: .seconds(60)) { isTerminated.value }
     }
 
     @Test func cancellationEndsAWaitForTextThatDoesNotEndForIt() async throws {

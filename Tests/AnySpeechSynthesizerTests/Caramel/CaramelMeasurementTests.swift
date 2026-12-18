@@ -231,6 +231,246 @@
             }
         }
 
+        /// The texts of the level measurement: one to three sentences, as the model card asks, of several kinds.
+        static let levelTexts = [
+            "Wait, hold on, you actually got the apartment?",
+            "The quick brown fox jumps over the lazy dog, and the five boxing wizards jump quickly.",
+            "I did. I still can't believe it. We move in on the first of next month.",
+            "Please put the kettle on, and tell me about your day.",
+            "No. Absolutely not. We are not doing that again.",
+            "The train to the coast leaves at a quarter past nine, so we should be at the station by nine.",
+        ]
+
+        /// The level of a stream at the vocoder's own level, with a fixed gain, and with the automatic gain,
+        /// each with the limiter.
+        ///
+        /// The streams are those of the public interface with 7 steps: each text with both voices and the six tones.
+        /// For each stream, the test prints the loudness, the level, and the peak of the vocoder's audio,
+        /// the gain that brings that audio to the loudness of a mastered file, the values of the same audio
+        /// after the mastering of a file, and the values after the fixed gain and after the automatic gain.
+        /// Then it prints the spread of the loudness between the streams in each case,
+        /// how fast the automatic gain moved, and how much the limiter did.
+        /// Last, it prints the loudness for several fixed gains and release times of the limiter.
+        ///
+        /// `CARAMEL_LEVEL_TEXTS` sets the number of texts, for a short run.
+        /// `CARAMEL_LEVEL_DIR` names a directory that keeps the vocoder's samples of each stream,
+        /// so that a second run measures other gains without the model.
+        @Test func streamLevels() async throws {
+            func decibels(_ value: Double) -> Double { 20 * log10(max(value, 1e-9)) }
+            func level(_ samples: [Float]) -> (loudness: Double, rms: Double, peak: Double) {
+                let values = samples.map(Double.init)
+                let meanSquare = values.reduce(0) { $0 + $1 * $1 } / Double(max(values.count, 1))
+                return (
+                    CaramelSignal.integratedLoudness(values, sampleRate: 48_000),
+                    decibels(meanSquare.squareRoot()),
+                    decibels(values.reduce(0) { max($0, abs($1)) })
+                )
+            }
+            func format(_ value: Double) -> String { String(format: "%6.1f", value) }
+            func summary(_ values: [Double]) -> String {
+                let sorted = values.sorted()
+                let mean = values.reduce(0, +) / Double(values.count)
+                let deviation = (values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count))
+                    .squareRoot()
+                return "mean \(format(mean)), median \(format(CaramelSignal.median(values))), "
+                    + "least \(format(sorted[0])), greatest \(format(sorted[sorted.count - 1])), "
+                    + "range \(format(sorted[sorted.count - 1] - sorted[0])), "
+                    + "standard deviation \(String(format: "%.2f", deviation)), "
+                    + "from the 5th to the 95th percentile \(format(CaramelSignal.percentile(values, 5))) to "
+                    + "\(format(CaramelSignal.percentile(values, 95)))"
+            }
+
+            let environment = ProcessInfo.processInfo.environment
+            let count = environment["CARAMEL_LEVEL_TEXTS"].flatMap(Int.init)
+            let texts = Array(Self.levelTexts.prefix(count ?? Self.levelTexts.count))
+            let directory = environment["CARAMEL_LEVEL_DIR"].map { URL(fileURLWithPath: $0) }
+            if let directory {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+            struct Stream {
+                var voice: String
+                var tone: String
+                var samples: [Float]
+                var loudness: Double
+                var gainToTarget: Double
+                var masteredLevel: Double
+                var fixedLoudness: Double
+                var automaticLoudness: Double
+            }
+            var streams: [Stream] = []
+            for voice in ["caramel-2-female", "caramel-2-male"] {
+                for tone in CaramelSpeechSynthesisModel.Tone.allCases {
+                    for (index, text) in texts.enumerated() {
+                        func samples(masters: Bool?) async throws -> [Float] {
+                            var options = SynthesisOptions()
+                            options[custom: CaramelSpeechSynthesisModel.self] = .init(
+                                tone: tone,
+                                mastersLoudness: masters
+                            )
+                            var samples: [Float] = []
+                            let stream = synthesizer.streamSynthesis(
+                                of: SpeechText(text),
+                                voice: SpeechSynthesizer.Voice(id: voice),
+                                options: options
+                            )
+                            for try await audio in stream { samples += audio.samples.channels[0] }
+                            return samples
+                        }
+                        let file = directory?.appending(path: "\(voice)-\(tone.name)-\(index).f32")
+                        let plain: [Float]
+                        if let file, let data = try? Data(contentsOf: file) {
+                            plain = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                        } else {
+                            plain = try await samples(masters: false)
+                            try file.map { try plain.withUnsafeBytes { Data($0) }.write(to: $0) }
+                            // The stream of the public interface has the package's gain.
+                            if index == 0 {
+                                var gained = CaramelStreamLevel(sampleRate: 48_000)
+                                let stream = try await samples(masters: nil)
+                                #expect(CaramelRuntime.relativeDifference(stream, gained.apply(to: plain)) <= 1e-3)
+                            }
+                        }
+                        #expect(!plain.isEmpty)
+                        let before = level(plain)
+                        let mastered = level(CaramelMastering.master(plain, sampleRate: 48_000).samples)
+                        var fixedGain = CaramelStreamLevel(sampleRate: 48_000, isAutomatic: false)
+                        let fixed = level(fixedGain.apply(to: plain))
+                        var gained = CaramelStreamLevel(sampleRate: 48_000)
+                        let after = level(gained.apply(to: plain))
+                        print(
+                            "measure: level \(voice) \(tone.name) text \(index): "
+                                + "vocoder \(format(before.loudness)) LUFS, \(format(before.rms)) dBFS RMS, "
+                                + "peak \(format(before.peak)) dBFS; "
+                                + "gain to -16 LUFS \(format(CaramelMastering.targetLoudness - before.loudness)) dB; "
+                                + "mastered \(format(mastered.loudness)) LUFS, \(format(mastered.rms)) dBFS RMS; "
+                                + "with the fixed gain \(format(fixed.loudness)) LUFS; "
+                                + "with the automatic gain \(format(after.loudness)) LUFS, "
+                                + "\(format(after.rms)) dBFS RMS, peak \(format(after.peak)) dBFS, "
+                                + "gain at the end \(format(gained.currentGainInDecibels)) dB"
+                        )
+                        streams.append(
+                            Stream(
+                                voice: voice,
+                                tone: tone.name,
+                                samples: plain,
+                                loudness: before.loudness,
+                                gainToTarget: CaramelMastering.targetLoudness - before.loudness,
+                                masteredLevel: mastered.rms,
+                                fixedLoudness: fixed.loudness,
+                                automaticLoudness: after.loudness
+                            )
+                        )
+                    }
+                }
+            }
+
+            func group(_ name: String, _ streams: [Stream]) {
+                print(
+                    "measure: \(name), \(streams.count) streams at the vocoder's level, "
+                        + "LUFS: \(summary(streams.map(\.loudness)))"
+                )
+            }
+            group("all", streams)
+            print("measure: gain to -16 LUFS, dB: \(summary(streams.map(\.gainToTarget)))")
+            print("measure: level after the mastering of a file, dBFS RMS: \(summary(streams.map(\.masteredLevel)))")
+            for voice in Set(streams.map(\.voice)).sorted() { group(voice, streams.filter { $0.voice == voice }) }
+            for tone in CaramelSpeechSynthesisModel.Tone.allCases.map(\.name) {
+                group(tone, streams.filter { $0.tone == tone })
+            }
+            // A sample that the limiter lowered by more than 1 dB has less than this part of its value.
+            let oneDecibel = Float(pow(10, -1.0 / 20))
+
+            // The spread between the streams, each of which is one run, and what the automatic gain did.
+            print("measure: spread at the vocoder's level, LUFS: \(summary(streams.map(\.loudness)))")
+            print("measure: spread with the fixed gain, LUFS: \(summary(streams.map(\.fixedLoudness)))")
+            print("measure: spread with the automatic gain, LUFS: \(summary(streams.map(\.automaticLoudness)))")
+            for isAutomatic in [false, true] {
+                // The gain before each block of 5 ms, in decibels.
+                let block = 240
+                var (lowered, total) = (0, 0)
+                var (greatestInOneSecond, greatestRate) = (0.0, 0.0)
+                var ends: [Double] = []
+                var travels: [Double] = []
+                for stream in streams {
+                    var gained = CaramelStreamLevel(sampleRate: 48_000, isAutomatic: isAutomatic)
+                    var gain = CaramelAutomaticGain(sampleRate: 48_000, startingGain: CaramelStreamLevel.gainInDecibels)
+                    var gains: [Double] = []
+                    let output = gained.apply(to: stream.samples)
+                    for (index, (input, output)) in zip(stream.samples, output).enumerated() {
+                        if index.isMultiple(of: block) { gains.append(gain.gainInDecibels) }
+                        let factor = isAutomatic ? gain.next(input) : gained.gain
+                        if input != 0, abs(output) < abs(input * factor) * oneDecibel { lowered += 1 }
+                    }
+                    total += output.count
+                    guard isAutomatic else { continue }
+                    let second = 48_000 / block
+                    for index in gains.indices.dropLast() {
+                        greatestRate = max(greatestRate, abs(gains[index + 1] - gains[index]) / 0.005)
+                        if index + second < gains.count {
+                            greatestInOneSecond = max(greatestInOneSecond, abs(gains[index + second] - gains[index]))
+                        }
+                    }
+                    ends.append(gains[gains.count - 1])
+                    // The way of the gain that is more than the way from its start to its end:
+                    // a gain that goes up and comes down again has a long way.
+                    let way = zip(gains, gains.dropFirst()).reduce(0) { $0 + abs($1.1 - $1.0) }
+                    travels.append(way - abs(gains[gains.count - 1] - gains[0]))
+                }
+                print(
+                    "measure: with the \(isAutomatic ? "automatic" : "fixed") gain, the limiter lowered "
+                        + "\(String(format: "%.2f%%", 100 * Double(lowered) / Double(total))) of the samples "
+                        + "by more than 1 dB"
+                )
+                if isAutomatic {
+                    print(
+                        "measure: automatic gain: greatest change in one second \(format(greatestInOneSecond)) dB, "
+                            + "greatest rate \(format(greatestRate)) dB/s; gain at the end of a stream, dB: "
+                            + "\(summary(ends)); way of the gain beyond its net change, dB: \(summary(travels))"
+                    )
+                }
+            }
+            for release in [0.03, 0.05, 0.1] {
+                for gain in [7.0, 8.0, 9.0, 10.0, 11.5] {
+                    var loudness: [Double] = []
+                    var rms: [Double] = []
+                    // The samples that the limiter lowered by more than 1 dB, those that it put at the ceiling,
+                    // which have another shape than the vocoder's, and all samples.
+                    var (lowered, shaped, total) = (0, 0, 0)
+                    var least: Float = 1
+                    for stream in streams {
+                        var gained = CaramelStreamLevel(
+                            sampleRate: 48_000,
+                            gainInDecibels: gain,
+                            isAutomatic: false,
+                            releaseTime: release
+                        )
+                        let output = gained.apply(to: stream.samples)
+                        let after = level(output)
+                        loudness.append(after.loudness)
+                        rms.append(after.rms)
+                        for (input, output) in zip(stream.samples, output) where input != 0 {
+                            let part = abs(output) / abs(input * gained.gain)
+                            if part < oneDecibel { lowered += 1 }
+                            least = min(least, part)
+                            if part < 0.999, abs(output) >= 0.9999 * CaramelStreamLevel.ceiling { shaped += 1 }
+                        }
+                        total += output.count
+                    }
+                    func percent(_ count: Int) -> String {
+                        String(format: "%.2f%%", 100 * Double(count) / Double(total))
+                    }
+                    print(
+                        "measure: fixed gain \(format(gain)) dB, release \(Int(release * 1000)) ms: "
+                            + "LUFS \(summary(loudness)); dBFS RMS \(summary(rms)); "
+                            + "the limiter lowered \(percent(lowered)) of the samples by more than 1 dB, "
+                            + "put \(percent(shaped)) at the ceiling, and lowered one by "
+                            + "\(format(-decibels(Double(least)))) dB"
+                    )
+                }
+            }
+        }
+
         /// The time of a file or one value, with one take and with four, and the memory of MLX.
         @Test(arguments: [1, 4])
         func whole(takes: Int) async throws {

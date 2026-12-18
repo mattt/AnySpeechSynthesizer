@@ -247,16 +247,9 @@
 
         // MARK: - Loudness
 
-        /// The integrated loudness of a mono signal in LUFS, as pyloudnorm's `Meter` measures it:
-        /// the K-weighting of ITU-R BS.1770, blocks of 400 ms that overlap by 75%, and the two gates.
-        ///
-        /// - Returns: The loudness, or negative infinity when no block is above the gates
-        ///   or the signal is shorter than one block.
-        static func integratedLoudness(_ samples: [Double], sampleRate: Double) -> Double {
-            let blockLength = 0.4
-            guard Double(samples.count) >= blockLength * sampleRate else { return -.infinity }
-            // The filters of the meter's "K-weighting" class: a high shelf and a high pass,
-            // with the formulas of the Audio EQ Cookbook.
+        /// The filters of the "K-weighting" of ITU-R BS.1770, as pyloudnorm's `Meter` makes them:
+        /// a high shelf and a high pass, with the formulas of the Audio EQ Cookbook.
+        static func kWeighting(sampleRate: Double) -> [Section] {
             func coefficients(gain: Double, q: Double, frequency: Double, isShelf: Bool) -> Section {
                 let a = pow(10, gain / 40)
                 let w0 = 2 * Double.pi * (frequency / sampleRate)
@@ -280,13 +273,24 @@
                     denominator: [1 + alpha, -2 * cos(w0), 1 - alpha]
                 )
             }
-            let weighted = filter(
-                samples,
-                with: [
-                    coefficients(gain: 4, q: 1 / 2.0.squareRoot(), frequency: 1500, isShelf: true),
-                    coefficients(gain: 0, q: 0.5, frequency: 38, isShelf: false),
-                ]
-            )
+            return [
+                coefficients(gain: 4, q: 1 / 2.0.squareRoot(), frequency: 1500, isShelf: true),
+                coefficients(gain: 0, q: 0.5, frequency: 38, isShelf: false),
+            ]
+        }
+
+        /// The loudness in LUFS of a mean square of K-weighted samples.
+        static func loudness(ofMeanSquare power: Double) -> Double { -0.691 + 10 * log10(power) }
+
+        /// The integrated loudness of a mono signal in LUFS, as pyloudnorm's `Meter` measures it:
+        /// the K-weighting of ITU-R BS.1770, blocks of 400 ms that overlap by 75%, and the two gates.
+        ///
+        /// - Returns: The loudness, or negative infinity when no block is above the gates
+        ///   or the signal is shorter than one block.
+        static func integratedLoudness(_ samples: [Double], sampleRate: Double) -> Double {
+            let blockLength = 0.4
+            guard Double(samples.count) >= blockLength * sampleRate else { return -.infinity }
+            let weighted = filter(samples, with: kWeighting(sampleRate: sampleRate))
 
             let step = 1.0 - 0.75
             let duration = Double(samples.count) / sampleRate
@@ -303,7 +307,7 @@
                 }
                 powers.append(sum / (blockLength * sampleRate))
             }
-            func loudness(_ power: Double) -> Double { -0.691 + 10 * log10(power) }
+            func loudness(_ power: Double) -> Double { Self.loudness(ofMeanSquare: power) }
             func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(values.count) }
             // The absolute gate at -70 LUFS, and then the gate 10 LU under the loudness of what passed it.
             let absolute = powers.filter { loudness($0) >= -70 }

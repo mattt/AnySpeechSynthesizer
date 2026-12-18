@@ -116,22 +116,32 @@ extension SpeechSynthesisModel where UnavailableReason == Never {
 /// and it refuses a text with markup that the model does not accept.
 /// ``adjustsRate`` and ``adjustsPitch`` are information for a caller:
 /// a model ignores a rate or a pitch that it cannot apply, and the synthesizer does not refuse the request.
+/// The two values are for the model, and not for each markup in ``markup``,
+/// so a model that reports `true` can still ignore the option for some text.
 public struct SpeechSynthesisCapabilities: Sendable, Hashable {
     /// The markup that the model accepts.
     public var markup: Set<SpeechText.Markup>
 
     /// Whether the model applies ``SynthesisOptions/rate``.
+    ///
+    /// `true` does not mean that the model applies the rate to every text.
+    /// ``SystemSpeechSynthesisModel`` reports `true` and applies the rate to plain text only:
+    /// for SSML text, the system ignores the rate, and the request gets no error.
+    /// To change the speed of SSML text, use the `<prosody>` element.
     public var adjustsRate: Bool
 
     /// Whether the model applies ``SynthesisOptions/pitch``.
+    ///
+    /// As for ``adjustsRate``, `true` does not mean every text:
+    /// ``SystemSpeechSynthesisModel`` reports `true` and ignores the pitch for SSML text.
     public var adjustsPitch: Bool
 
     /// Creates capabilities.
     ///
     /// - Parameters:
     ///   - markup: The markup that the model accepts.
-    ///   - adjustsRate: Whether the model applies ``SynthesisOptions/rate``.
-    ///   - adjustsPitch: Whether the model applies ``SynthesisOptions/pitch``.
+    ///   - adjustsRate: Whether the model applies ``SynthesisOptions/rate``, to some text or to all.
+    ///   - adjustsPitch: Whether the model applies ``SynthesisOptions/pitch``, to some text or to all.
     public init(
         markup: Set<SpeechText.Markup> = [.plain],
         adjustsRate: Bool = false,
