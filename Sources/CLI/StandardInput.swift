@@ -15,14 +15,17 @@ enum StandardInput {
     /// So the read runs on its own thread, and a cancelled task stops waiting for it.
     /// The thread stays blocked until the process exits, which the command does after a cancellation.
     ///
-    /// - Throws: `CancellationError` when the task is cancelled before the input ends.
+    /// - Throws: `CancellationError` when the task is cancelled before the input ends,
+    ///   or the error of a read that fails.
     static func readToEnd() async throws -> Data {
         let result = Result()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 guard result.wait(with: continuation) else { return }
                 Thread.detachNewThread {
-                    result.finish(.success(FileHandle.standardInput.readDataToEndOfFile()))
+                    // A read that fails, such as the read of a directory, throws here.
+                    // `readDataToEndOfFile()` raises an exception for it, which ends the process.
+                    result.finish(Swift.Result { try FileHandle.standardInput.readToEnd() ?? Data() })
                 }
                 // The package's tests wait for this file before they send a signal.
                 if let path = ProcessInfo.processInfo.environment[readyFileVariable] {

@@ -22,11 +22,14 @@ struct StandardInputTests {
 
     /// Starts the command with a pipe for its standard input.
     ///
-    /// - Parameter readyFile: A file that the command creates when it waits for standard input.
+    /// - Parameters:
+    ///   - readyFile: A file that the command creates when it waits for standard input.
+    ///   - standardInput: A file for the command's standard input, in place of the pipe.
     func start(
         arguments: [String],
         readyFile: URL? = nil,
-        output: Pipe? = nil
+        output: Pipe? = nil,
+        standardInput: FileHandle? = nil
     ) throws -> (process: Process, input: Pipe, errors: Pipe, exit: AsyncStream<Void>) {
         let process = Process()
         process.executableURL = Self.products.appending(path: "speak")
@@ -38,7 +41,7 @@ struct StandardInputTests {
         }
         let input = Pipe()
         let errors = Pipe()
-        process.standardInput = input
+        process.standardInput = standardInput ?? input
         process.standardOutput = output ?? FileHandle.nullDevice
         process.standardError = errors
         let (exit, finish) = AsyncStream<Void>.makeStream()
@@ -106,6 +109,26 @@ struct StandardInputTests {
         } when: {
             message.contains("no voice")
         }
+    }
+
+    /// A read of standard input that fails is an error of the command, with its message, and not a crash.
+    @Test func standardInputThatCannotBeReadIsAnError() async throws {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        // A read of a directory fails.
+        let descriptor = open(scratch.path, O_RDONLY)
+        try #require(descriptor >= 0)
+        let directory = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let (process, _, errors, exit) = try start(arguments: ["--output", output.path], standardInput: directory)
+        await waitForExit(of: process, exit)
+
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 1)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(message.hasPrefix("error: "), "\(message)")
+        #expect(message.split(separator: "\n").count == 1, "\(message)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
     }
 
     @Test func aWordThatIsASubcommandIsSpokenWithTheSynthesizeSubcommand() async throws {
