@@ -200,6 +200,12 @@ struct SynthesisPipeline {
                 case nil:
                     break
                 }
+                if let failure = splitter.failure {
+                    // The sentences before the character that the splitter cannot cut are spoken.
+                    textError = failure
+                    readAhead.cancel()
+                    self.readAhead = nil
+                }
                 segments += new.map { (SpeechText($0.text), $0.offset) }
             }
             if !segments.isEmpty {

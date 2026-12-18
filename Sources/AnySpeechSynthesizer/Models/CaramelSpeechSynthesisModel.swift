@@ -612,7 +612,10 @@
             appliesStreamGain = !isWhole && custom?.mastersLoudness ?? true
 
             readsPauseTags = request.text.markup == .caramel
-            segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
+            let runs = Self.runs(of: request.text.string, keepingPauseTags: readsPauseTags)
+            // A character that the splitter cannot cut is an error before any audio of the text.
+            if let failure = runs.failure { throw failure }
+            segments = runs.texts
             // The check of the request passes a text with a character that is not whitespace.
             // A text with no letter and no digit has no run, and the model would return no audio for it.
             guard !segments.isEmpty else {
@@ -638,6 +641,17 @@
         /// A text that arrives in pieces has the same cuts, because the synthesizer's splitter
         /// has the control tokens from ``CaramelSpeechSynthesisModel/wholeStrings``.
         static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
+            runs(of: text, keepingPauseTags: keepingPauseTags).texts
+        }
+
+        /// Cuts a text into the texts of the runs, as ``segments(of:keepingPauseTags:)`` does.
+        ///
+        /// - Returns: The texts, and the splitter's error when one character of the text is longer
+        ///   than the splitter's limit of UTF-16 code units. The texts are then of the text before that character.
+        static func runs(
+            of text: String,
+            keepingPauseTags: Bool
+        ) -> (texts: [String], failure: SpeechSynthesisError?) {
             var splitter = SentenceSplitter(wholeStrings: CaramelTokenizer.marks(withPauseTags: keepingPauseTags))
             let parts = (splitter.add(text) + splitter.finish()).map(\.text)
 
@@ -654,7 +668,7 @@
                     count = 1
                 }
             }
-            return runs
+            return (runs, splitter.failure)
         }
     }
 

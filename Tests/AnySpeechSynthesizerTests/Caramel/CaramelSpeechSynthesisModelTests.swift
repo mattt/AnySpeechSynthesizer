@@ -128,6 +128,18 @@
             }
         }
 
+        /// A character that is longer than the splitter's limit has no place for a cut,
+        /// so the plan refuses the text before any run, also when sentences are before the character.
+        @Test func planRefusesACharacterThatIsLongerThanTheLimit() async throws {
+            let marks = String(repeating: "\u{301}", count: SentenceSplitter.maximumUnitCount)
+            for delivery in [SpeechSynthesisRequest.Delivery.incremental, .whole] {
+                await expectError(.invalidText) { _ = try plan(SpeechText("One. a" + marks), delivery: delivery) }
+            }
+            // The limit itself is not too long.
+            let longest = "One. a" + marks.dropLast()
+            #expect(try plan(SpeechText(longest)).segments.joined() == longest)
+        }
+
         /// A file or one value has four takes of each run by default, and a stream has one.
         @Test func planMastersOnlyAWholeDeliveryUnlessTheOptionIsOff() throws {
             func plan(_ delivery: SpeechSynthesisRequest.Delivery, masters: Bool? = nil) throws -> CaramelPlan {

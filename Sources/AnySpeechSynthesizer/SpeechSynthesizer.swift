@@ -281,13 +281,15 @@ public struct SpeechSynthesizer: Sendable {
     /// in that length, or at 300 characters when it has no whitespace, and the part before the cut is ready at once.
     /// So the text that waits for the end of a sentence is never longer than that.
     /// Characters with very many code units, such as a letter with hundreds of combining marks,
-    /// are also cut at 2,400 UTF-16 code units.
+    /// are also cut at 2,400 UTF-16 code units, between two characters.
+    /// One character of more than 2,400 UTF-16 code units has no place for a cut: after the audio of the
+    /// sentences before it, the stream throws an error of the kind ``SpeechSynthesisError/Kind/invalidText``.
     /// The sentences do not depend on where the elements end.
     ///
     /// The Caramel-2 model speaks up to three sentences, and up to 300 characters, in one run.
     /// A run can be longer to keep a pause tag or a control token whole.
     /// A cut at 300 characters is then not ready at once in one case:
-    /// while the text so far ends with the start of a control token, the cut waits for the rest of it.
+    /// while the text so far ends with a control token or the start of one, the cut waits for the text after it.
     /// A run starts when one or more sentences are ready. It has the sentences that are ready then
     /// and follow each other in the text: it does not wait for further text to fill the run.
     /// The last sentence so far is not ready, so it does wait for the text after it or the end of the text.

@@ -147,6 +147,9 @@ Text of more than 300 characters with no ready sentence
 is cut after its last whitespace in that length,
 or at 300 characters when it has none,
 and the part before the cut is ready at once.
+A single character of more than 2,400 UTF-16 code units,
+such as a letter with thousands of combining marks, can't be cut:
+synthesis throws `invalidText`.
 So text without letters, such as a long run of numbers, doesn't wait for the end of input.
 Sentences without letters or digits, such as a lone emoji, are skipped.
 If none remain, synthesis throws `invalidText`.
@@ -475,7 +478,7 @@ A run can be longer to keep a pause tag or a control token whole.
 When you [speak text as it arrives](#speak-text-as-it-arrives),
 each run takes consecutive sentences ready at its start, within those limits.
 A cut at 300 characters waits for more text only while the text so far
-ends with the start of a control token.
+ends with a control token or the start of one.
 It doesn't wait for more.
 A skipped sentence forces a break.
 
@@ -565,7 +568,7 @@ options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false
 | Part | Setting |
 | --- | --- |
 | Gain at the start of each run | 9 dB |
-| Measure | An estimate of the loudness of the run so far: K-weighted blocks of 5 ms, without a pause after about its first 0.46 s. The file meter reads blocks of 400 ms, so its value can differ. |
+| Measure | An estimate of the loudness of the run so far: K-weighted blocks of 5 ms, without a pause after about its first 0.46 s when the speech before it is at the mean level of the run. The file meter reads blocks of 400 ms, so its value can differ. |
 | Target | -14.5 LUFS before the limiter, which gives about -16 LUFS after it |
 | Speed | 3 dB in a second at most, up or down, with a smoothing time constant of 0.3 s |
 | Limits of the gain | 3 to 21 dB |
