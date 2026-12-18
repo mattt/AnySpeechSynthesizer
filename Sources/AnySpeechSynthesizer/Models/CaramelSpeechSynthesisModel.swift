@@ -106,9 +106,12 @@
     /// The vocoder's own level is low, and it differs from run to run:
     /// 72 measured streams of one run each were from -37.6 to -19.0 LUFS, with a median of -23.9.
     /// So the model gives a stream a gain and limits the peaks to -1.35 dB.
-    /// Each run starts with a gain of 9 dB. The model then measures the loudness of the run so far
+    /// Each run starts with a gain of 9 dB. The model then estimates the loudness of the run so far
     /// and moves the gain toward the loudness of a mastered file, by 3 dB in a second at most,
-    /// and within 3 to 21 dB. A pause does not move the gain.
+    /// and within 3 to 21 dB.
+    /// The estimate reads blocks of 5 ms and leaves out a pause after about its first half second.
+    /// It is not the measurement of the mastering, which reads blocks of 400 ms, so the two can differ.
+    /// A pause does not stop the gain: the gain goes on toward the value that the estimate asks for.
     /// Neither the gain nor the limiter reads a sample ahead, so the first audio is not later.
     /// The limiter carries on through every run of one stream, also when the text arrives in pieces.
     /// The limit is for the model's samples at 48 kHz: the synthesizer applies the volume

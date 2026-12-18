@@ -561,11 +561,12 @@ options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false
 | Part | Setting |
 | --- | --- |
 | Gain at the start of each run | 9 dB |
-| Measure | The loudness of the run so far, as the loudness meter measures it: K-weighted, without the pauses |
+| Measure | An estimate of the loudness of the run so far: K-weighted blocks of 5 ms, without a pause after about its first 0.46 s. The file meter reads blocks of 400 ms, so its value can differ. |
 | Target | -14.5 LUFS before the limiter, which gives about -16 LUFS after it |
 | Speed | 3 dB in a second at most, up or down, with a smoothing time constant of 0.3 s |
 | Limits of the gain | 3 to 21 dB |
 | Start of a run | The measure is a guess with the weight of 0.5 s of speech, so the gain moves less and less as the run goes on |
+| Pauses | The gain keeps moving toward the value that the measure asks for, then rests |
 | Limiter | Peaks at -1.35 dB; it lowers its gain at the sample that would pass the limit, and recovers with a time constant of 50 ms |
 
 Resetting gain to 9 dB per run gave more consistent levels than carrying it over.
