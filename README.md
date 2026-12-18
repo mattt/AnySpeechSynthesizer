@@ -32,10 +32,10 @@ Command-line builds need SwiftPM support for MLX's Metal shaders.
 
 ## Installation
 
-Until the first release, specify a branch in your `Package.swift`.
+Add the package to your `Package.swift`.
 
 ```swift
-.package(url: "https://github.com/mattt/AnySpeechSynthesizer", branch: "main")
+.package(url: "https://github.com/mattt/AnySpeechSynthesizer", from: "0.1.0")
 ```
 
 With the default traits, the library has no dependencies.
@@ -44,7 +44,7 @@ Enable `MLX` to add Caramel-2,
 and [swift-huggingface](https://github.com/huggingface/swift-huggingface).
 
 ```swift
-.package(url: "https://github.com/mattt/AnySpeechSynthesizer", branch: "main", traits: ["MLX"])
+.package(url: "https://github.com/mattt/AnySpeechSynthesizer", from: "0.1.0", traits: ["MLX"])
 ```
 
 ## Usage
