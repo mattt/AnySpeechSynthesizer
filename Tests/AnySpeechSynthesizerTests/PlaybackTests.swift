@@ -137,6 +137,40 @@ struct PlaybackTests {
         #expect(output.stopCount == 1)
     }
 
+    @Test func anOutputThatStopsWithNoCallbackEndsAWaitForTheModel() async throws {
+        // The model returns one piece, and its second call does not return.
+        // The output has less than its lead, so the player waits for the model and not for the output.
+        var model = FakeModel(pieceCount: 3, pieceLength: 1_000)
+        model.blocksAfter = 1
+        let output = FakeOutput(.holds)
+        let stream = stream(of: model)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { model.log.blocked == 1 }
+        #expect(output.scheduled == [1_000])
+
+        // The output stops and reports nothing.
+        output.halt()
+        await TestAudio.expectError(.playbackInterrupted, from: task)
+        #expect(output.stopCount == 1)
+        #expect(model.log.released == 1)
+    }
+
+    @Test func anOutputThatStopsWithNoCallbackEndsAWaitForText() async throws {
+        // The first sentence plays, and the text stays open with no further element.
+        let model = FakeModel(pieceCount: 1, pieceLength: 1_000)
+        let output = FakeOutput(.holds)
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        continuation.yield("One. Tw")
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text)
+        let task = Task { try await SpeechPlayer.play(stream, through: output) }
+        try await TestAudio.wait { model.log.released == 1 && output.scheduled == [1_000] }
+
+        output.halt()
+        await TestAudio.expectError(.playbackInterrupted, from: task)
+        #expect(output.stopCount == 1)
+        continuation.finish()
+    }
+
     @Test func anOutputThatStopsWithNoCallbackEndsAWaitForItsLead() async throws {
         let model = FakeModel(pieceCount: 20, pieceLength: 24_000)
         let output = FakeOutput(.holds)
