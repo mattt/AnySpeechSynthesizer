@@ -168,15 +168,9 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
         return SystemSpeechExecutor(utterance: try Self.utterance(for: request, string: text.string), text: text)
     }
 
-    /// Makes the utterance for a request, with its voice and its settings.
-    ///
-    /// - Parameters:
-    ///   - request: The request.
-    ///   - string: The string for the utterance, or `nil` for the request's text in Normalization Form C.
-    static func utterance(for request: SpeechSynthesisRequest, string: String? = nil) throws -> AVSpeechUtterance {
-        let string = string ?? NormalizedText(request.text.string).string
-        let options = request.options
-        let custom = options[custom: SystemSpeechSynthesisModel.self]
+    /// Checks the ranges of the model's own options, which do not depend on the text.
+    static func checkCustomOptions(of request: SpeechSynthesisRequest) throws {
+        let custom = request.options[custom: SystemSpeechSynthesisModel.self]
         if let rate = custom?.rate {
             guard (AVSpeechUtteranceMinimumSpeechRate ... AVSpeechUtteranceMaximumSpeechRate).contains(rate) else {
                 throw SpeechSynthesisError.unsupportedConfiguration(
@@ -192,6 +186,18 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
                 )
             }
         }
+    }
+
+    /// Makes the utterance for a request, with its voice and its settings.
+    ///
+    /// - Parameters:
+    ///   - request: The request.
+    ///   - string: The string for the utterance, or `nil` for the request's text in Normalization Form C.
+    static func utterance(for request: SpeechSynthesisRequest, string: String? = nil) throws -> AVSpeechUtterance {
+        let string = string ?? NormalizedText(request.text.string).string
+        let options = request.options
+        let custom = options[custom: SystemSpeechSynthesisModel.self]
+        try checkCustomOptions(of: request)
         let rate = custom?.rate ?? options.rate.map { Self.utteranceRate(forSpeed: $0) }
         let pitch = custom?.pitchMultiplier ?? options.pitch.map { Float(min(max($0, 0.5), 2)) }
 
@@ -294,5 +300,12 @@ extension SpeechSynthesizer.Voice {
             quality: quality,
             traits: traits
         )
+    }
+}
+
+extension SystemSpeechSynthesisModel: SettingsCheckingModel {
+    /// The ranges of the model's own options. The voice and the language need the system, and they wait for the text.
+    func checkSettings(of request: SpeechSynthesisRequest) throws {
+        try Self.checkCustomOptions(of: request)
     }
 }

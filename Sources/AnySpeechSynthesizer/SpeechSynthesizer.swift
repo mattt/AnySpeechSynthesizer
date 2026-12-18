@@ -316,6 +316,9 @@ public struct SpeechSynthesizer: Sendable {
     /// The last sentence before the error was not ready, so it is not spoken.
     /// Markup that the model does not accept, and an option with a value out of its range,
     /// are errors before the stream reads the sequence.
+    /// That includes the custom options of the system model and of the Caramel-2 model.
+    /// A model of your own checks its custom options when it makes its first executor,
+    /// which is after the first sentence has arrived.
     /// A text with nothing to speak, which includes a text with no letter and no digit,
     /// is an error of the kind ``SpeechSynthesisError/Kind/invalidText``, when the sequence ends.
     /// A sentence with words for which the model returns no audio is an error of the kind

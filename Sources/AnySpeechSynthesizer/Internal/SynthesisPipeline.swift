@@ -56,6 +56,18 @@ protocol WholeStringModel {
     var wholeStrings: [String] { get }
 }
 
+/// A model that can check the settings of a request before it has the text.
+///
+/// A text that arrives in pieces can stay open with no element, so the pipeline asks such a model
+/// for the errors of the voice and the options before it reads the text.
+protocol SettingsCheckingModel {
+    /// Checks the parts of a request that do not depend on its text,
+    /// with the errors that the model's `makeExecutor(for:)` throws for them.
+    ///
+    /// - Parameter request: A request whose text has the markup of the text to come, and any string.
+    func checkSettings(of request: SpeechSynthesisRequest) throws
+}
+
 struct SynthesisPipeline {
     /// Returns the next piece of a text, or `nil` after the last piece.
     typealias TextReader = (isolated (any Actor)?) async throws -> String?
@@ -162,6 +174,7 @@ struct SynthesisPipeline {
             // The markup and the options are known before the text, and the text can stay open with no element.
             // So a request that the model refuses fails here, before the reader asks the text for anything.
             try template.validateMarkupAndOptions(for: model.capabilities)
+            try (model as? any SettingsCheckingModel)?.checkSettings(of: template)
             // Only a model that joins sentences has a use for text that arrives during a run.
             readAhead = TextReadAhead(
                 limit: maximumSentencesPerRun > 1 ? Self.readAheadLimit : 0,

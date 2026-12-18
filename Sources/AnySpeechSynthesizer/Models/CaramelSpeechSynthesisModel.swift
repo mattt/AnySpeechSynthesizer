@@ -679,6 +679,16 @@
         var maximumSentencesPerRun: Int { CaramelPlan.maximumSentencesPerRun }
     }
 
+    extension CaramelSpeechSynthesisModel: SettingsCheckingModel {
+        /// The checks of the plan: the voice, the language, and the ranges of the model's own options.
+        func checkSettings(of request: SpeechSynthesisRequest) throws {
+            // The plan checks the settings and cuts the text. A text of one letter passes its checks of the text.
+            var request = request
+            request.text = SpeechText("a", markup: request.text.markup)
+            _ = try CaramelPlan(request: request, capabilities: capabilities)
+        }
+    }
+
     extension CaramelSpeechSynthesisModel: WholeStringModel {
         /// The control tokens, which the tokenizer finds in plain text.
         /// A text that arrives in pieces is plain, so its pause tags are text, and a cut can divide one.

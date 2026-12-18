@@ -298,6 +298,26 @@ struct StandardInputTests {
             #expect(abs(level(mastered) + 17) < 4, "\(level(mastered)) dBFS")
         }
 
+        /// Steps or takes out of range are errors of the command line,
+        /// before the command reads standard input, which stays open here.
+        @Test(arguments: [["--steps", "1"], ["--steps", "65"], ["--takes", "0"], ["--takes", "5"]])
+        func stepsOrTakesOutOfRangeAreAnErrorBeforeStandardInputIsRead(flags: [String]) async throws {
+            let scratch = try makeScratch()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let output = scratch.appending(path: "speech.wav")
+            let (process, input, errors, exit) = try start(
+                arguments: ["--model", "caramel"] + flags + ["--output", output.path]
+            )
+            await waitForExit(of: process, exit)
+            withExtendedLifetime(input) {}
+
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == 64)
+            let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(message.contains("must be from"), "\(message)")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+        }
+
         /// A tone that is not one of the six is an error of the command line, before any synthesis.
         @Test func anUnknownToneIsAnError() async throws {
             let scratch = try makeScratch()

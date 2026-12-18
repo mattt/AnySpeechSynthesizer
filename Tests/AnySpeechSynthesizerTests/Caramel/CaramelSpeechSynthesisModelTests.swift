@@ -337,6 +337,28 @@
             }
         }
 
+        /// A text that arrives in pieces can stay open with no element.
+        /// The stream checks the model's own options, and the voice, before it reads the text.
+        @Test func streamRefusesOptionsOutOfRangeBeforeItReadsTheText() async throws {
+            let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+            defer { continuation.finish() }
+            let text = CountingText(base: base)
+            let synthesizer = SpeechSynthesizer(model: model)
+            for custom in [
+                CaramelSpeechSynthesisModel.CustomSynthesisOptions(steps: 1),
+                CaramelSpeechSynthesisModel.CustomSynthesisOptions(takes: 5),
+            ] {
+                let stream = synthesizer.streamSynthesis(of: text, options: options(custom))
+                await TestAudio.expectError(
+                    .unsupportedConfiguration,
+                    from: Task { try await TestAudio.collect(stream) }
+                )
+            }
+            let other = synthesizer.streamSynthesis(of: text, voice: SpeechSynthesizer.Voice(id: "other"))
+            await TestAudio.expectError(.voiceNotFound, from: Task { try await TestAudio.collect(other) })
+            #expect(text.requests.value == 0)
+        }
+
         #if os(macOS) && arch(arm64)
             /// A model whose files are not in the cache is unavailable, makes no executor, and downloads nothing.
             @Test func modelWithoutFilesMakesNoExecutor() async throws {

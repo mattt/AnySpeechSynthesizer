@@ -894,6 +894,23 @@ struct TextPiecesTests {
         continuation.finish()
     }
 
+    /// The system model checks its own options too before the stream reads the text.
+    @Test func aCustomOptionOfTheSystemModelOutOfRangeIsAnErrorBeforeTheTextIsRead() async throws {
+        let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+        defer { continuation.finish() }
+        let text = CountingText(base: base)
+        for custom in [
+            SystemSpeechSynthesisModel.CustomSynthesisOptions(pitchMultiplier: 3),
+            SystemSpeechSynthesisModel.CustomSynthesisOptions(rate: 2),
+        ] {
+            var options = SynthesisOptions()
+            options[custom: SystemSpeechSynthesisModel.self] = custom
+            let stream = SpeechSynthesizer().streamSynthesis(of: text, options: options)
+            await TestAudio.expectError(.unsupportedConfiguration, from: Task { try await TestAudio.collect(stream) })
+        }
+        #expect(text.requests.value == 0)
+    }
+
     /// A text in pieces is plain, and the options are known before the text: the stream checks them
     /// before it asks the text for an element, so a text that stays open and silent does not hide the error.
     @Test func aRequestThatIsRefusedIsAnErrorBeforeTheTextIsRead() async throws {
