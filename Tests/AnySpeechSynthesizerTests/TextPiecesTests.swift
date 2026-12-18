@@ -876,6 +876,26 @@ struct TextPiecesTests {
         continuation.finish()
     }
 
+    /// A text in pieces is plain, and the options are known before the text: the stream checks them
+    /// before it asks the text for an element, so a text that stays open and silent does not hide the error.
+    @Test func aRequestThatIsRefusedIsAnErrorBeforeTheTextIsRead() async throws {
+        let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+        defer { continuation.finish() }
+        let text = CountingText(base: base)
+
+        var ssmlOnly = model()
+        ssmlOnly.capabilities = SpeechSynthesisCapabilities(markup: [.ssml])
+        let refused = SpeechSynthesizer(model: ssmlOnly).streamSynthesis(of: text)
+        await TestAudio.expectError(.unsupportedMarkup, from: Task { try await TestAudio.collect(refused) })
+        #expect(text.requests.value == 0)
+
+        for options in [SynthesisOptions(sampleRate: 0), SynthesisOptions(volume: 2), SynthesisOptions(rate: -1)] {
+            let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text, options: options)
+            await TestAudio.expectError(.unsupportedConfiguration, from: Task { try await TestAudio.collect(stream) })
+        }
+        #expect(text.requests.value == 0)
+    }
+
     /// A model whose text has a control token. The pipeline gives it each token whole.
     private struct TokenModel: SpeechSynthesisModel, WholeStringModel {
         var base: FakeModel

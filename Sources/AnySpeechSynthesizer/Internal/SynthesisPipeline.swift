@@ -157,6 +157,9 @@ struct SynthesisPipeline {
         isolation actor: isolated (any Actor)?
     ) async throws -> (text: SpeechText, offset: Int)? {
         if let makeReader {
+            // The markup and the options are known before the text, and the text can stay open with no element.
+            // So a request that the model refuses fails here, before the reader asks the text for anything.
+            try template.validateMarkupAndOptions(for: model.capabilities)
             // Only a model that joins sentences has a use for text that arrives during a run.
             readAhead = TextReadAhead(
                 limit: maximumSentencesPerRun > 1 ? Self.readAheadLimit : 0,
@@ -431,16 +434,32 @@ extension SpeechSynthesisRequest {
     /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``,
     ///   ``SpeechSynthesisError/Kind/invalidText``, or ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
     public func validate(for capabilities: SpeechSynthesisCapabilities) throws {
+        try validateMarkup(for: capabilities)
+        guard text.string.contains(where: { !$0.isWhitespace }) else {
+            throw SpeechSynthesisError.invalidText("The text is empty.")
+        }
+        try validateOptions(for: capabilities)
+    }
+
+    /// Checks the parts of the request that do not depend on the string of the text:
+    /// the markup and the options, as ``validate(for:)`` checks them.
+    ///
+    /// The pipeline calls this method for a text that arrives in pieces, before it reads the text.
+    func validateMarkupAndOptions(for capabilities: SpeechSynthesisCapabilities) throws {
+        try validateMarkup(for: capabilities)
+        try validateOptions(for: capabilities)
+    }
+
+    private func validateMarkup(for capabilities: SpeechSynthesisCapabilities) throws {
         guard capabilities.markup.contains(text.markup) else {
             let accepted = capabilities.markup.map(\.rawValue).sorted().joined(separator: ", ")
             throw SpeechSynthesisError.unsupportedMarkup(
                 "The model does not accept \(text.markup.rawValue) markup. It accepts: \(accepted)."
             )
         }
-        guard text.string.contains(where: { !$0.isWhitespace }) else {
-            throw SpeechSynthesisError.invalidText("The text is empty.")
-        }
+    }
 
+    private func validateOptions(for capabilities: SpeechSynthesisCapabilities) throws {
         if let rate = options.rate {
             guard rate.isFinite, rate > 0 else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The rate must be greater than 0; it is \(rate).")

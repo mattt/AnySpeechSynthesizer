@@ -131,6 +131,24 @@ struct StandardInputTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
     }
 
+    /// An option that the synthesizer refuses is an error before the command reads standard input,
+    /// so the command does not wait for input that it cannot speak.
+    @Test func anOptionOutOfRangeIsAnErrorBeforeStandardInputIsRead() async throws {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        let (process, input, errors, exit) = try start(arguments: ["--sample-rate", "0", "--output", output.path])
+        // The writing end of the pipe stays open, so a read of standard input does not end.
+        await waitForExit(of: process, exit)
+        withExtendedLifetime(input) {}
+
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 1)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(message.hasPrefix("error: The sample rate must be"), "\(message)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+    }
+
     @Test func aWordThatIsASubcommandIsSpokenWithTheSynthesizeSubcommand() async throws {
         let scratch = try makeScratch()
         defer { try? FileManager.default.removeItem(at: scratch) }
