@@ -211,6 +211,166 @@ private struct StubbornText: AsyncSequence, Sendable {
         #expect(segments(of: ["\u{0663}"]) == [Segment(text: "\u{0663}", offset: 0)])
     }
 
+    @Test func sentencesWithNoLetterAreCompleteBeforeTheTextEnds() {
+        // After "!", a digit starts the next sentence as a letter does.
+        let piece = String(repeating: "1! ", count: 100)
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for _ in 0 ..< 10 {
+            let new = splitter.add(piece)
+            #expect(new.count >= 99)
+            segments += new
+        }
+        segments += splitter.finish()
+        #expect(segments.count == 1_000)
+        #expect(segments.dropLast().allSatisfy { $0.text == "1! " })
+        #expect(segments.map(\.offset) == Array(stride(from: 0, to: 3_000, by: 3)))
+        #expect(self.segments(of: [String(repeating: piece, count: 10)]) == segments)
+
+        // After a full stop, a number can still continue the sentence, until the next full stop shows that it did not.
+        #expect(splitter.add("1. 2").isEmpty)
+        #expect(splitter.add(". 3") == [Segment(text: "1. ", offset: 3_000)])
+        // The end of the text makes the ends of the sentences that remain certain.
+        #expect(splitter.finish() == [Segment(text: "2. ", offset: 3_003), Segment(text: "3", offset: 3_006)])
+    }
+
+    @Test func textThatWaitsForTheEndOfASentenceHasALimit() {
+        // No letter follows the full stop, so its sentence never becomes certain.
+        let pieces = ["One. "] + (0 ..< 2_000).map { "\($0) " }
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for piece in pieces {
+            segments += splitter.add(piece)
+            #expect(splitter.waitingUnitCount <= SentenceSplitter.maximumLength)
+        }
+        #expect(segments.count >= 25)
+        #expect(segments.first?.text.hasPrefix("One. 0 1 2 ") == true)
+        #expect(segments.allSatisfy { $0.text.count <= SentenceSplitter.maximumLength && $0.text.hasSuffix(" ") })
+        segments += splitter.finish()
+        #expect(segments.map(\.text).joined() == pieces.joined())
+        #expect(self.segments(of: [pieces.joined()]) == segments)
+        #expect(self.segments(of: pieces.joined().map { String($0) }) == segments)
+    }
+
+    @Test func aCharacterWithoutEndDoesNotMakeTheTextThatWaitsLonger() {
+        // One letter with 10,000 combining marks is one character.
+        let marks = String(repeating: "\u{301}", count: 10_000)
+        let text = "Go. a" + marks + " End."
+        #expect(text.count < 20)
+        var splitter = SentenceSplitter()
+        var segments: [Segment] = []
+        for scalar in text.unicodeScalars {
+            segments += splitter.add(String(scalar))
+            #expect(splitter.waitingUnitCount <= SentenceSplitter.maximumUnitCount + 2)
+        }
+        segments += splitter.finish()
+        // The splitter stops at the character, and returns no part of it and no text after it.
+        #expect(segments == [Segment(text: "Go. ", offset: 0)])
+        #expect(splitter.failure?.kind == .invalidText)
+        #expect(self.segments(of: [text]) == segments)
+    }
+
+    @Test func aCutAtTheLimitIsNotInsideAWholeString() {
+        let tokens = ["<s>", "<|im_end|>"]
+        func segments(of pieces: [String]) -> [Segment] {
+            var splitter = SentenceSplitter(wholeStrings: tokens)
+            let segments = pieces.flatMap { splitter.add($0) }
+            return segments + splitter.finish()
+        }
+        // The case of the review: the limit of 300 characters is inside the token.
+        let text = String(repeating: "a", count: 298) + "<s>" + "bbb"
+        #expect(self.segments(of: [text]).map(\.text.count) == [300, 4])
+        #expect(segments(of: [text]).map(\.text.count) == [301, 3])
+        #expect(segments(of: [text]).map(\.offset) == [0, 301])
+
+        // The limit is at each place before a token, inside it, and after it, and the text arrives in any two pieces.
+        for token in tokens {
+            for count in 288 ... 301 {
+                let text = String(repeating: "a", count: count) + token + String(repeating: "b", count: 310)
+                let whole = segments(of: [text])
+                #expect(whole.map(\.text).joined() == text)
+                #expect(whole.count { $0.text.contains(token) } == 1, "\(count) \(token)")
+                #expect(whole.allSatisfy { $0.text.count < SentenceSplitter.maximumLength + token.count })
+                let isSame = text.indices.allSatisfy { index in
+                    segments(of: [String(text[..<index]), String(text[index...])]) == whole
+                }
+                #expect(isSame, "\(count) \(token)")
+                #expect(segments(of: text.map { String($0) }) == whole)
+            }
+        }
+        // A cut after whitespace is never inside a token, so it does not wait for the text after it.
+        var splitter = SentenceSplitter(wholeStrings: tokens)
+        #expect(splitter.add(String(repeating: "word ", count: 60) + "x").count == 1)
+        // The start of a token at the end of the text is not a token.
+        #expect(segments(of: [String(repeating: "a", count: 299) + "<s"]).map(\.text.count) == [300, 1])
+    }
+
+    @Test func aCutAtTheLimitWaitsOnlyForTextThatCanCompleteAWholeString() {
+        let tokens = ["<s>", "<|im_end|>", "<|execute_start|>"]
+        // No token can be across the cut, so the cut does not wait for more text.
+        var digits = SentenceSplitter(wholeStrings: tokens)
+        #expect(digits.add(String(repeating: "1", count: 301)).map(\.text.count) == [300])
+        var bracket = SentenceSplitter(wholeStrings: tokens)
+        #expect(bracket.add(String(repeating: "a", count: 298) + "<x>").map(\.text.count) == [300])
+
+        // The start of a token before the cut waits for the text that completes the token or does not.
+        var splitter = SentenceSplitter(wholeStrings: tokens)
+        #expect(splitter.add(String(repeating: "a", count: 299) + "<|e").isEmpty)
+        #expect(splitter.add("xecute_star").isEmpty)
+        // The character after the token shows that the token's end is the end of a character.
+        #expect(splitter.add("t|>").isEmpty)
+        #expect(splitter.add("b").map(\.text.count) == [299 + 17])
+        var other = SentenceSplitter(wholeStrings: tokens)
+        #expect(other.add(String(repeating: "a", count: 299) + "<|e").isEmpty)
+        #expect(other.add("n").map(\.text.count) == [300])
+    }
+
+    /// Whether each segment starts and ends between two characters of the text,
+    /// so that a word marker for all of a segment has a range in the text.
+    func areBetweenCharacters(_ segments: [Segment], of text: String) -> Bool {
+        segments.allSatisfy { segment in
+            let range = segment.offset ..< segment.offset + segment.text.utf16.count
+            return SynthesizedAudio.WordMarker(textRange: range, framePosition: 0).range(in: text) != nil
+        }
+    }
+
+    @Test func aCharacterThatIsLongerThanTheLimitIsNotCut() {
+        // One letter with 2,400 combining marks is one character of 2,401 UTF-16 code units.
+        let text = "Go. a" + String(repeating: "\u{301}", count: SentenceSplitter.maximumUnitCount) + " end."
+        var splitter = SentenceSplitter()
+        let segments = splitter.add(text) + splitter.finish()
+        #expect(areBetweenCharacters(segments, of: text))
+        #expect(segments == [Segment(text: "Go. ", offset: 0)])
+        #expect(splitter.failure?.kind == .invalidText)
+
+        // The limit itself is not too long.
+        let longest = "Go. a" + String(repeating: "\u{301}", count: SentenceSplitter.maximumUnitCount - 1) + " end."
+        var other = SentenceSplitter()
+        let all = other.add(longest) + other.finish()
+        #expect(all.map(\.text).joined() == longest)
+        #expect(other.failure == nil)
+    }
+
+    @Test func aCutAfterAWholeStringIsNotInsideACharacter() {
+        func segments(of pieces: [String]) -> [Segment] {
+            var splitter = SentenceSplitter(wholeStrings: ["<s>"])
+            let segments = pieces.flatMap { splitter.add($0) }
+            return segments + splitter.finish()
+        }
+        // The mark after the token makes one character with the last character of the token.
+        for tail in ["", "b", " b", String(repeating: "b", count: 310)] {
+            let text = String(repeating: "a", count: 298) + "<s>\u{301}" + tail
+            let whole = segments(of: [text])
+            #expect(areBetweenCharacters(whole, of: text))
+            #expect(whole.map(\.text).joined() == text)
+            #expect(segments(of: text.unicodeScalars.map { String($0) }) == whole)
+        }
+        // The token is complete at the end of the text that has arrived. The next piece can still have a mark.
+        var splitter = SentenceSplitter(wholeStrings: ["<s>"])
+        #expect(splitter.add(String(repeating: "a", count: 298) + "<s>").isEmpty)
+        #expect(splitter.add("b").map(\.text.count) == [301])
+    }
+
     @Test func whitespaceIsNotASegment() {
         #expect(segments(of: ["  ", "\n", " "]).isEmpty)
         #expect(segments(of: []).isEmpty)
@@ -758,6 +918,104 @@ struct TextPiecesTests {
         _ = try await TestAudio.result(of: reader).get()
     }
 
+    /// Text with no letter does not wait for the end of the text:
+    /// numbers after "!" are sentences, and numbers after a full stop are cut at the limit of a segment.
+    @Test(arguments: [
+        ["1! 2! 3! "],
+        ["One. "] + [String](repeating: "12 ", count: 200),
+    ])
+    func textWithNoLetterIsSpokenBeforeTheTextEnds(pieces: [String]) async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text)
+        for piece in pieces { continuation.yield(piece) }
+
+        // The text stays open, and the first audio arrives.
+        let first = Task<Int, any Error> {
+            for try await piece in stream { return piece.samples.frameCount }
+            return 0
+        }
+        #expect(try await TestAudio.result(of: first).get() > 0)
+        continuation.finish()
+    }
+
+    /// The system model checks its own options too before the stream reads the text.
+    @Test func aCustomOptionOfTheSystemModelOutOfRangeIsAnErrorBeforeTheTextIsRead() async throws {
+        let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+        defer { continuation.finish() }
+        let text = CountingText(base: base)
+        for custom in [
+            SystemSpeechSynthesisModel.CustomSynthesisOptions(pitchMultiplier: 3),
+            SystemSpeechSynthesisModel.CustomSynthesisOptions(rate: 2),
+        ] {
+            var options = SynthesisOptions()
+            options[custom: SystemSpeechSynthesisModel.self] = custom
+            let stream = SpeechSynthesizer().streamSynthesis(of: text, options: options)
+            await TestAudio.expectError(.unsupportedConfiguration, from: Task { try await TestAudio.collect(stream) })
+        }
+        #expect(text.requests.value == 0)
+    }
+
+    /// A text in pieces is plain, and the options are known before the text: the stream checks them
+    /// before it asks the text for an element, so a text that stays open and silent does not hide the error.
+    @Test func aRequestThatIsRefusedIsAnErrorBeforeTheTextIsRead() async throws {
+        let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+        defer { continuation.finish() }
+        let text = CountingText(base: base)
+
+        var ssmlOnly = model()
+        ssmlOnly.capabilities = SpeechSynthesisCapabilities(markup: [.ssml])
+        let refused = SpeechSynthesizer(model: ssmlOnly).streamSynthesis(of: text)
+        await TestAudio.expectError(.unsupportedMarkup, from: Task { try await TestAudio.collect(refused) })
+        #expect(text.requests.value == 0)
+
+        for options in [SynthesisOptions(sampleRate: 0), SynthesisOptions(volume: 2), SynthesisOptions(rate: -1)] {
+            let stream = SpeechSynthesizer(model: model()).streamSynthesis(of: text, options: options)
+            await TestAudio.expectError(.unsupportedConfiguration, from: Task { try await TestAudio.collect(stream) })
+        }
+        #expect(text.requests.value == 0)
+    }
+
+    /// A model whose text has a control token. The pipeline gives it each token whole.
+    private struct TokenModel: SpeechSynthesisModel, WholeStringModel {
+        var base: FakeModel
+        var wholeStrings: [String] { ["<s>"] }
+
+        func makeExecutor(for request: SpeechSynthesisRequest) async throws -> any SpeechSynthesisExecutor {
+            try await base.makeExecutor(for: request)
+        }
+    }
+
+    @Test func aRunOfTextInPiecesHasAModelsWholeStringWhole() async throws {
+        let text = String(repeating: "a", count: 298) + "<s>" + String(repeating: "b", count: 40)
+        for index in [text.startIndex, text.index(text.startIndex, offsetBy: 299), text.endIndex] {
+            let model = TokenModel(base: model(markers: false))
+            let pieces = [String(text[..<index]), String(text[index...])]
+            _ = try await TestAudio.collect(SpeechSynthesizer(model: model).streamSynthesis(of: self.text(pieces)))
+            #expect(model.base.log.requests.map(\.text.string.count) == [301, 40])
+        }
+        // A model without such strings gets the cut at the limit.
+        let plain = model(markers: false)
+        _ = try await TestAudio.collect(SpeechSynthesizer(model: plain).streamSynthesis(of: self.text([text])))
+        #expect(plain.log.requests.map(\.text.string.count) == [300, 41])
+    }
+
+    /// A model with whole strings gets a cut at the limit at once when no such string can be across the cut.
+    @Test func aCutAtTheLimitDoesNotWaitForTextOfAModelWithWholeStrings() async throws {
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let model = TokenModel(base: model(markers: false))
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text)
+        continuation.yield(String(repeating: "1", count: 301))
+
+        // The text stays open, and the audio of the first 300 digits arrives.
+        let first = Task<Int, any Error> {
+            for try await piece in stream { return piece.samples.frameCount }
+            return 0
+        }
+        #expect(try await TestAudio.result(of: first).get() > 0)
+        #expect(model.base.log.requests.map(\.text.string.count) == [300])
+        continuation.finish()
+    }
+
     @Test func aSentenceWithNoWordIsSkippedAndTheMarkersAfterItKeepTheirPlaces() async throws {
         let model = model()
         let whole = "One. \u{1F600}! Two."
@@ -769,6 +1027,32 @@ struct TextPiecesTests {
         let markers = pieces.flatMap { $0.wordMarkers ?? [] }
         #expect(markers.map(\.framePosition) == [0, 500])
         #expect(markers.map { $0.range(in: whole).map { String(whole[$0]) } } == ["One. ", "Two."])
+    }
+
+    /// A character of more than 2,400 UTF-16 code units has no place for a cut between two characters.
+    @Test func aCharacterThatIsLongerThanTheLimitIsAnErrorAfterTheSentencesBeforeIt() async throws {
+        let model = model()
+        let (text, continuation) = AsyncStream.makeStream(of: String.self)
+        let character = "a" + String(repeating: "\u{301}", count: SentenceSplitter.maximumUnitCount)
+        // The text stays open after the character.
+        continuation.yield("One. " + character)
+        let stream = SpeechSynthesizer(model: model).streamSynthesis(of: text)
+        let task = Task {
+            var pieces: [SynthesizedAudio] = []
+            do {
+                for try await piece in stream { pieces.append(piece) }
+            } catch let error as SpeechSynthesisError {
+                return (pieces, error.kind)
+            }
+            throw CancellationError()
+        }
+        let (pieces, kind) = try await TestAudio.result(of: task).get()
+        continuation.finish()
+        #expect(kind == .invalidText)
+        #expect(model.log.requests.map(\.text.string) == ["One. "])
+        let whole = "One. " + character
+        let markers = pieces.flatMap { $0.wordMarkers ?? [] }
+        #expect(markers.map { $0.range(in: whole).map { String(whole[$0]) } } == ["One. "])
     }
 
     @Test(arguments: [[], ["  ", "\n"], ["\u{1F600}"], ["\u{1F600}! ", "... \u{1F600}", "\n?"]])

@@ -103,6 +103,12 @@ struct ModelOptions: ParsableArguments {
                     "The tone \"\(tone)\" is unknown. The tones are \(Self.toneNames.joined(separator: ", "))."
                 )
             }
+            if let steps, !(2 ... 64).contains(steps) {
+                throw ValidationError("The steps must be from 2 through 64.")
+            }
+            if let takes, !(1 ... 4).contains(takes) {
+                throw ValidationError("The takes must be from 1 through 4.")
+            }
         }
 
         /// Sets the options of the caramel model. A model reads only its own custom options.

@@ -108,10 +108,16 @@
 
     /// A gain that follows the loudness of a run slowly, toward the loudness of a mastered file.
     ///
-    /// The gain measures the run so far as the loudness meter of the mastering measures a whole run:
+    /// The gain estimates the loudness of the run so far in the way of the loudness meter of the mastering:
     /// the mean square of the K-weighted samples, without the quiet parts.
-    /// It reads samples in blocks of 5 ms. The gain of a block comes from the blocks before it only,
+    /// The estimate is not that meter's value. The meter reads blocks of 400 ms of a whole run,
+    /// and the gain reads blocks of 5 ms, with a level over ``momentaryTime`` that decides which blocks count.
+    /// That level falls slowly, so about the first 0.46 s of a pause is in the estimate, and lowers it.
+    /// The gain of a block comes from the blocks before it only,
     /// so the gain reads no sample ahead and delays none.
+    ///
+    /// A pause does not stop the gain. In a pause, the gain goes on toward the value that the measure asks for,
+    /// which the speech before the pause decided, and then rests.
     ///
     /// At the start of a run, the gain is the starting gain, and the measure is a guess:
     /// the loudness at which the starting gain is right, with the weight of ``priorDuration`` of speech.
@@ -151,7 +157,10 @@
         static let momentaryTime = 0.2
 
         /// A block counts as speech when its level is no more than this under the mean level of the run so far,
-        /// in decibels, as in the loudness meter, and over ``absoluteGate``. A pause does not change the measure.
+        /// in decibels, as in the loudness meter, and over ``absoluteGate``.
+        /// The level is that of ``momentaryTime``, so the blocks of a pause count until the level has fallen
+        /// this far: about 0.46 s after speech at the mean level of the run.
+        /// The rest of a pause does not change the measure.
         ///
         /// The mean level of the run is that of all its blocks over the absolute gate, without the guess,
         /// so a run that is much quieter than the guess still counts as speech.

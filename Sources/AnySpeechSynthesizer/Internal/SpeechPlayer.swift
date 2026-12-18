@@ -85,6 +85,46 @@ protocol SpeechOutput: SendableMetatype {
     var isRunning: Bool { get }
 }
 
+/// An output that the two tasks of a player share: the task that plays, and the task that watches the output.
+///
+/// A lock guards every use of the output, so each task uses it alone.
+/// The type is `@unchecked Sendable` for that reason: an output and its buffers are not `Sendable`.
+private final class SharedSpeechOutput<Output: SpeechOutput>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var output: Output
+    /// Whether the player has started the output and has not stopped it.
+    private var isStarted = false
+
+    init(_ output: sending Output) {
+        self.output = output
+    }
+
+    /// Whether the output stopped by itself: the player started it and did not stop it, and it does not run.
+    var hasStopped: Bool {
+        lock.withLock { isStarted && !output.isRunning }
+    }
+
+    func start(format: AVAudioFormat, record: PlaybackRecord) throws {
+        try lock.withLock {
+            try output.start(format: format, record: record)
+            isStarted = true
+        }
+    }
+
+    func schedule(_ buffer: AVAudioPCMBuffer) {
+        lock.withLock { output.schedule(buffer) }
+    }
+
+    /// Stops the output, when the player has started it.
+    func stop() {
+        lock.withLock {
+            guard isStarted else { return }
+            isStarted = false
+            output.stop()
+        }
+    }
+}
+
 /// Plays a stream of speech through an audio output.
 enum SpeechPlayer {
     /// The most audio that waits in the output, in seconds.
@@ -95,7 +135,8 @@ enum SpeechPlayer {
 
     /// The longest time between two looks at the output while frames wait in it.
     ///
-    /// An output can stop with no report. The player finds that at its next look.
+    /// An output can stop with no report. The player finds that at its next look,
+    /// also while it waits for the model or for text.
     static let checkInterval = Duration.milliseconds(100)
 
     /// Plays every piece of a stream and returns when the last frame has played.
@@ -108,6 +149,7 @@ enum SpeechPlayer {
     ///   when the output stops by itself, or the error of the stream.
     static func play(_ stream: SynthesisStream, through output: sending some SpeechOutput) async throws {
         let record = PlaybackRecord()
+        let output = SharedSpeechOutput(output)
         let playback = Task {
             try await run(stream, through: output, record: record)
         }
@@ -115,6 +157,9 @@ enum SpeechPlayer {
         let timer = Task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: checkInterval)
+                // The playback task can wait for the model or for text, where it does not look at the output.
+                // This task looks for it, and the interruption ends that wait.
+                if output.hasStopped { record.interrupted(stoppedMessage) }
                 record.check()
             }
         }
@@ -132,14 +177,14 @@ enum SpeechPlayer {
         }
     }
 
-    private static func run(
+    private static let stoppedMessage = "The audio output stopped while the speech played."
+
+    private static func run<Output: SpeechOutput>(
         _ stream: SynthesisStream,
-        through output: some SpeechOutput,
+        through output: SharedSpeechOutput<Output>,
         record: PlaybackRecord
     ) async throws {
-        var output = output
         var reports = record.reports.makeAsyncIterator()
-        var isStarted = false
         var scheduledFrames = 0
 
         /// Throws when the output has stopped or the task is cancelled.
@@ -148,8 +193,8 @@ enum SpeechPlayer {
                 throw SpeechSynthesisError.playbackInterrupted(reason)
             }
             try Task.checkCancellation()
-            if isStarted, !output.isRunning {
-                throw SpeechSynthesisError.playbackInterrupted("The audio output stopped while the speech played.")
+            if output.hasStopped {
+                throw SpeechSynthesisError.playbackInterrupted(stoppedMessage)
             }
         }
 
@@ -167,6 +212,7 @@ enum SpeechPlayer {
 
         do {
             var iterator = stream.makeAsyncIterator()
+            var isStarted = false
             while let audio = try await iterator.next() {
                 let buffer = try audio.makeBuffer()
                 if !isStarted {
@@ -183,7 +229,7 @@ enum SpeechPlayer {
             // An engine that stops calls back for the buffers that it discards, as if they played.
             try requireOutput()
         } catch {
-            if isStarted { output.stop() }
+            output.stop()
             // An interruption cancels this task to end a wait for the model.
             if error is CancellationError, let reason = record.interruption {
                 throw SpeechSynthesisError.playbackInterrupted(reason)

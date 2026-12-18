@@ -520,12 +520,19 @@
 
         /// Waits until the callers that arrived earlier have left.
         ///
+        /// - Parameter admitsCancelledTaskWhenFree: Whether a cancelled task is admitted when no caller is.
+        ///   With `true`, the caller does its own check for a cancellation after this method,
+        ///   where it can free what it holds. A cancelled task never waits in the queue.
         /// - Throws: `CancellationError` when the task is cancelled before the caller is admitted.
-        func enter() async throws {
+        func enter(admitsCancelledTaskWhenFree: Bool = false) async throws {
             let id = UUID()
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (waiter: Waiter) in
                     let admitted: Result<Void, any Error>? = state.withLock { state in
+                        if admitsCancelledTaskWhenFree, !state.isBusy {
+                            state.isBusy = true
+                            return .success(())
+                        }
                         // The handler sets the flag before it runs,
                         // so a caller that it did not find in the queue sees the flag.
                         if Task.isCancelled { return .failure(CancellationError()) }
@@ -802,10 +809,14 @@
         }
 
         func next() async throws -> AudioSamples? {
-            try await calls.enter()
+            // A call in a cancelled task must end the run and free the runtime's turn, as every error does.
+            // So a cancelled task that finds no other call enters, and the check below throws inside the scope
+            // that ends the run. A cancelled task behind another call throws here: that call owns the run.
+            try await calls.enter(admitsCancelledTaskWhenFree: true)
             defer { calls.leave() }
             guard !isFinished else { return nil }
             do {
+                try Task.checkCancellation()
                 if !isAdmitted {
                     // The wait ends with `CancellationError` when the task is cancelled.
                     try await runtime.admission.enter()

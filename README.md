@@ -112,7 +112,8 @@ for marker in audio.wordMarkers ?? [] {
 
 `wordMarkers` stays `nil` until the model reports timing.
 An empty array means no word starts in this piece.
-To catch late markers, streams with timing hold each piece until the next arrives.
+To catch late markers, streams that have timing, or can still get it,
+hold each piece until the next arrives.
 
 `framePosition` counts output frames from the utterance's start
 at any `sampleRate`.
@@ -139,12 +140,17 @@ try await speech.value
 
 Send only new text.
 Element boundaries can fall midword without affecting sentence breaks.
-A sentence is ready when the next sentence's first letter arrives or input ends.
+A sentence is ready when later text can no longer continue it,
+usually at the next sentence's first letter, or when input ends.
 At line breaks, the synthesizer waits for text after the newline.
-Text of more than 300 characters with no end of a sentence
+Text of more than 300 characters with no ready sentence
 is cut after its last whitespace in that length,
 or at 300 characters when it has none,
 and the part before the cut is ready at once.
+A single character of more than 2,400 UTF-16 code units,
+such as a letter with thousands of combining marks, can't be cut:
+synthesis throws `invalidText`.
+So text without letters, such as a long run of numbers, doesn't wait for the end of input.
 Sentences without letters or digits, such as a lone emoji, are skipped.
 If none remain, synthesis throws `invalidText`.
 
@@ -264,11 +270,13 @@ guard synthesizer.isAvailable else { return }
 
 `assetInstallationRequest()` returns `nil` for the system model.
 For Caramel-2, the request downloads and verifies five files (2.4 GB).
+Its progress counts the bytes of all five files, including files already in the cache,
+so the total is the most that the request downloads.
 
 ```swift
 let synthesizer = SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
 if let request = try await synthesizer.assetInstallationRequest() {
-    print("Downloading \(request.progress.totalUnitCount) bytes")
+    print("Installing \(request.progress.totalUnitCount) bytes")
     try await request.downloadAndInstall()
 }
 try await synthesizer.speak("Hey, um... I'm Caramel. This is actually my voice.")
@@ -451,7 +459,7 @@ try await synthesizer.speak("I can't believe you remembered.", options: options)
 
 `Tone(named:)` accepts the same names as `--tone` and otherwise returns `nil`.
 
-On the same Mac, identical text, runs, voice, tone, noise `seed`,
+On the same Mac, identical text, markup, runs, voice, tone, noise `seed`,
 sampling `steps`, and take count give the same speech.
 The best of four takes isn't always the first.
 For streaming input, timing can change the runs.
@@ -469,6 +477,8 @@ A run can be longer to keep a pause tag or a control token whole.
 
 When you [speak text as it arrives](#speak-text-as-it-arrives),
 each run takes consecutive sentences ready at its start, within those limits.
+A cut at 300 characters waits for more text only while the text so far
+ends with a control token or the start of one.
 It doesn't wait for more.
 A skipped sentence forces a break.
 
@@ -558,11 +568,12 @@ options[custom: CaramelSpeechSynthesisModel.self] = .init(mastersLoudness: false
 | Part | Setting |
 | --- | --- |
 | Gain at the start of each run | 9 dB |
-| Measure | The loudness of the run so far, as the loudness meter measures it: K-weighted, without the pauses |
+| Measure | An estimate of the loudness of the run so far: K-weighted blocks of 5 ms, without a pause after about its first 0.46 s when the speech before it is at the mean level of the run. The file meter reads blocks of 400 ms, so its value can differ. |
 | Target | -14.5 LUFS before the limiter, which gives about -16 LUFS after it |
 | Speed | 3 dB in a second at most, up or down, with a smoothing time constant of 0.3 s |
 | Limits of the gain | 3 to 21 dB |
 | Start of a run | The measure is a guess with the weight of 0.5 s of speech, so the gain moves less and less as the run goes on |
+| Pauses | The gain keeps moving toward the value that the measure asks for, then rests |
 | Limiter | Peaks at -1.35 dB; it lowers its gain at the sample that would pass the limit, and recovers with a time constant of 50 ms |
 
 Resetting gain to 9 dB per run gave more consistent levels than carrying it over.
@@ -728,6 +739,8 @@ When synthesis stops, it releases the executor.
 Free resources in the executor's deinitializer.
 
 For word timing, implement `takeWordMarkers()`.
+If it returns `nil` until your engine reports its first marker,
+also return `true` from `mayReportWordMarkers`.
 The synthesizer converts seconds from the start of your audio to output frames.
 
 This model generates a one-second tone for any text.
@@ -794,8 +807,9 @@ and provide credits in `attribution`.
   Tests use only MLX Swift 0.33.1.
 - `speak` tests use controlled output.
   Device changes on the default output are untested.
-- Tests check format, duration, and silence.
-  Nobody has checked sound quality by ear.
+- Tests check format, duration, and silence, not sound quality.
+  The owner has listened to file and stream samples of both engines,
+  on one Mac (2026-12-17 and 2026-12-18).
 
 A model for hosted services is planned.
 

@@ -115,6 +115,31 @@
             )
         }
 
+        /// A text with no letter and no digit has no run, so the plan refuses it as a text in pieces is refused,
+        /// before the model looks for its files.
+        @Test(arguments: ["!", "\u{1F600}", "... ?!", "<>"])
+        func planRefusesATextWithNothingToSpeak(text: String) async throws {
+            for delivery in [SpeechSynthesisRequest.Delivery.incremental, .whole] {
+                await expectError(.invalidText) { _ = try plan(SpeechText(text), delivery: delivery) }
+                await expectError(.invalidText) { _ = try plan(.caramel(text), delivery: delivery) }
+            }
+            await expectError(.invalidText) {
+                _ = try await model.makeExecutor(for: SpeechSynthesisRequest(text: SpeechText(text)))
+            }
+        }
+
+        /// A character that is longer than the splitter's limit has no place for a cut,
+        /// so the plan refuses the text before any run, also when sentences are before the character.
+        @Test func planRefusesACharacterThatIsLongerThanTheLimit() async throws {
+            let marks = String(repeating: "\u{301}", count: SentenceSplitter.maximumUnitCount)
+            for delivery in [SpeechSynthesisRequest.Delivery.incremental, .whole] {
+                await expectError(.invalidText) { _ = try plan(SpeechText("One. a" + marks), delivery: delivery) }
+            }
+            // The limit itself is not too long.
+            let longest = "One. a" + marks.dropLast()
+            #expect(try plan(SpeechText(longest)).segments.joined() == longest)
+        }
+
         /// A file or one value has four takes of each run by default, and a stream has one.
         @Test func planMastersOnlyAWholeDeliveryUnlessTheOptionIsOff() throws {
             func plan(_ delivery: SpeechSynthesisRequest.Delivery, masters: Bool? = nil) throws -> CaramelPlan {
@@ -256,6 +281,28 @@
             }
         }
 
+        /// A text that arrives in pieces has each control token whole in one run, as the plan of the whole text has,
+        /// wherever its elements end.
+        @Test func textInPiecesHasTheRunsOfTheWholeText() throws {
+            let model = CaramelSpeechSynthesisModel()
+            #expect(model.wholeStrings == CaramelTokenizer.controlTokens)
+            /// The runs of a text in pieces: the segments of the synthesizer's splitter, each as the plan cuts it.
+            func runs(of pieces: [String]) -> [String] {
+                var splitter = SentenceSplitter(wholeStrings: model.wholeStrings)
+                let segments = pieces.flatMap { splitter.add($0) } + splitter.finish()
+                return segments.flatMap { CaramelPlan.segments(of: $0.text, keepingPauseTags: false) }
+            }
+            for token in CaramelTokenizer.controlTokens {
+                // The limit of 300 characters is before the last character of the token. Neither part can join another.
+                let text = String(repeating: "a", count: 301 - token.count) + token + String(repeating: "b", count: 310)
+                let whole = CaramelPlan.segments(of: text, keepingPauseTags: false)
+                #expect(whole.first?.hasSuffix(token) == true, "\(token)")
+                let isSame = text.indices.allSatisfy { runs(of: [String(text[..<$0]), String(text[$0...])]) == whole }
+                #expect(isSame, "\(token)")
+                #expect(runs(of: text.map { String($0) }) == whole, "\(token)")
+            }
+        }
+
         /// A pause tag stays whole, and it stays in the text only with the model's markup.
         @Test func planKeepsPauseTagsWhole() throws {
             let text = "I did. <p:500> I still can't believe it."
@@ -300,6 +347,28 @@
                 #expect(segments.joined() == text)
                 #expect(segments.count { $0.contains("<p:900>") } == 1)
             }
+        }
+
+        /// A text that arrives in pieces can stay open with no element.
+        /// The stream checks the model's own options, and the voice, before it reads the text.
+        @Test func streamRefusesOptionsOutOfRangeBeforeItReadsTheText() async throws {
+            let (base, continuation) = AsyncThrowingStream.makeStream(of: String.self)
+            defer { continuation.finish() }
+            let text = CountingText(base: base)
+            let synthesizer = SpeechSynthesizer(model: model)
+            for custom in [
+                CaramelSpeechSynthesisModel.CustomSynthesisOptions(steps: 1),
+                CaramelSpeechSynthesisModel.CustomSynthesisOptions(takes: 5),
+            ] {
+                let stream = synthesizer.streamSynthesis(of: text, options: options(custom))
+                await TestAudio.expectError(
+                    .unsupportedConfiguration,
+                    from: Task { try await TestAudio.collect(stream) }
+                )
+            }
+            let other = synthesizer.streamSynthesis(of: text, voice: SpeechSynthesizer.Voice(id: "other"))
+            await TestAudio.expectError(.voiceNotFound, from: Task { try await TestAudio.collect(other) })
+            #expect(text.requests.value == 0)
         }
 
         #if os(macOS) && arch(arm64)

@@ -46,6 +46,28 @@ protocol StreamStateModel {
     ) async throws -> any SpeechSynthesisExecutor
 }
 
+/// A model whose text can have strings that one run must have whole, such as control tokens.
+///
+/// A text that arrives in pieces is cut at a count of characters when it has no end of a sentence
+/// and no whitespace. For such a model, the pipeline does not make that cut inside one of the strings,
+/// so the model reads the string in a text in pieces as it does in a text that it gets whole.
+protocol WholeStringModel {
+    /// The strings in plain text. They have no whitespace, and no two of them can overlap in a text.
+    var wholeStrings: [String] { get }
+}
+
+/// A model that can check the settings of a request before it has the text.
+///
+/// A text that arrives in pieces can stay open with no element, so the pipeline asks such a model
+/// for the errors of the voice and the options before it reads the text.
+protocol SettingsCheckingModel {
+    /// Checks the parts of a request that do not depend on its text,
+    /// with the errors that the model's `makeExecutor(for:)` throws for them.
+    ///
+    /// - Parameter request: A request whose text has the markup of the text to come, and any string.
+    func checkSettings(of request: SpeechSynthesisRequest) throws
+}
+
 struct SynthesisPipeline {
     /// Returns the next piece of a text, or `nil` after the last piece.
     typealias TextReader = (isolated (any Actor)?) async throws -> String?
@@ -99,10 +121,15 @@ struct SynthesisPipeline {
     private var textLength = 0
     /// Whether an executor has given word markers.
     private var givesMarkers = false
+    /// Whether the current executor can give its first word markers later.
+    private var mayGiveMarkers = false
     /// The markers that are not in a returned piece yet, with their times in the whole speech.
     private var markers: [SpeechSynthesisWordMarker] = []
-    /// The newest piece, which waits for the markers that an engine reports after the audio.
-    /// A run without markers holds no piece.
+    /// The newest audio of the executor, which waits for the markers that the next call can report.
+    /// The pipeline converts it after that call, so each piece of its audio has those markers.
+    /// A run without markers, of an executor that cannot give them later, holds no audio.
+    private var heldInput: AudioSamples?
+    /// The newest piece of an executor that has ended, which waits to learn whether it is the last.
     private var held: SynthesizedAudio?
     /// Whether the current executor has ended, and the pieces of its audio are still to return.
     private var runIsEnding = false
@@ -125,6 +152,7 @@ struct SynthesisPipeline {
                 delivery: .incremental
             )
             self.makeReader = makeReader
+            splitter = SentenceSplitter(wholeStrings: (model as? any WholeStringModel)?.wholeStrings ?? [])
         }
     }
 
@@ -146,6 +174,10 @@ struct SynthesisPipeline {
         isolation actor: isolated (any Actor)?
     ) async throws -> (text: SpeechText, offset: Int)? {
         if let makeReader {
+            // The markup and the options are known before the text, and the text can stay open with no element.
+            // So a request that the model refuses fails here, before the reader asks the text for anything.
+            try template.validateMarkupAndOptions(for: model.capabilities)
+            try (model as? any SettingsCheckingModel)?.checkSettings(of: template)
             // Only a model that joins sentences has a use for text that arrives during a run.
             readAhead = TextReadAhead(
                 limit: maximumSentencesPerRun > 1 ? Self.readAheadLimit : 0,
@@ -167,6 +199,12 @@ struct SynthesisPipeline {
                     self.readAhead = nil
                 case nil:
                     break
+                }
+                if let failure = splitter.failure {
+                    // The sentences before the character that the splitter cannot cut are spoken.
+                    textError = failure
+                    readAhead.cancel()
+                    self.readAhead = nil
                 }
                 segments += new.map { (SpeechText($0.text), $0.offset) }
             }
@@ -226,6 +264,7 @@ struct SynthesisPipeline {
                     runIsEnding = false
                     // The next executor says for itself whether it gives markers.
                     givesMarkers = false
+                    mayGiveMarkers = false
                     markers = []
                     if let runError { throw runError }
                     continue
@@ -256,6 +295,7 @@ struct SynthesisPipeline {
                     } else {
                         self.executor = try await model.makeExecutor(for: request)
                     }
+                    mayGiveMarkers = self.executor?.mayReportWordMarkers ?? false
                     continue
                 }
                 let samples: AudioSamples?
@@ -266,6 +306,7 @@ struct SynthesisPipeline {
                     // The audio from before the error is valid. Return all of it, then throw the error.
                     self.executor = nil
                     runError = error
+                    try feedHeldInput()
                     try timeline?.finishRun()
                     runIsEnding = true
                     continue
@@ -299,18 +340,25 @@ struct SynthesisPipeline {
                     }
                     // The next segment can arrive much later, so the audio of this one does not wait for it:
                     // the converter returns the frames that it keeps for the input that follows.
+                    try feedHeldInput()
                     try timeline?.finishRun()
                     runIsEnding = true
                     continue
                 }
                 try check(samples)
+                // This call has reported the markers of the audio before it, also when it returns no frames.
+                try feedHeldInput()
                 guard samples.frameCount > 0 else { continue }
                 if let volume = template.options.volume, volume != 1 {
                     samples.scale(by: Float(volume))
                 }
                 inputDuration += Double(samples.frameCount) / samples.sampleRate
                 runFrameCount += samples.frameCount
-                try timeline?.feed(samples)
+                if givesMarkers || mayGiveMarkers {
+                    heldInput = samples
+                } else {
+                    try timeline?.feed(samples)
+                }
             }
         } catch {
             // A failure is the end of the run.
@@ -325,20 +373,30 @@ struct SynthesisPipeline {
     private mutating func finish() {
         isFinished = true
         executor = nil
+        heldInput = nil
         readAhead?.cancel()
         readAhead = nil
         makeReader = nil
         timeline = nil
     }
 
+    /// Gives the converter the audio that waited for the markers of the next call.
+    private mutating func feedHeldInput() throws {
+        guard let samples = heldInput else { return }
+        heldInput = nil
+        try timeline?.feed(samples)
+    }
+
     /// Wraps samples in the output's format at the stream's position, and returns the piece that is ready.
     ///
-    /// A run with markers returns the piece before this one,
-    /// because the engine can report a marker just after the audio of its word.
+    /// The executor has reported the markers of the audio that the converter has, so a piece has its markers.
+    /// After the end of an executor with markers, the function returns the piece before this one,
+    /// because the last piece also gets the markers after the end of the audio.
     private mutating func emit(_ samples: AudioSamples) -> SynthesizedAudio? {
         let audio = SynthesizedAudio(samples: samples, framePosition: position)
         position += AVAudioFramePosition(samples.frameCount)
-        guard givesMarkers else { return audio }
+        guard givesMarkers || mayGiveMarkers else { return audio }
+        guard runIsEnding else { return release(audio, isLast: false) }
         defer { held = audio }
         return held.map { release($0, isLast: false) }
     }
@@ -350,6 +408,8 @@ struct SynthesisPipeline {
     /// A marker after the last frame of the last piece gets that frame,
     /// so every marker is in the audio that the stream has returned.
     private mutating func release(_ audio: SynthesizedAudio, isLast: Bool) -> SynthesizedAudio {
+        // A piece that waited for markers that did not come has none.
+        guard givesMarkers else { return audio }
         let end = audio.framePosition + AVAudioFramePosition(audio.samples.frameCount)
         let rate = audio.samples.sampleRate
         var taken: [SynthesizedAudio.WordMarker] = []
@@ -411,7 +471,7 @@ extension SpeechSynthesisRequest {
     /// - the text has a character that is not whitespace;
     /// - ``SynthesisOptions/rate`` and ``SynthesisOptions/pitch`` are finite and greater than 0;
     /// - ``SynthesisOptions/volume`` is from 0 through 1;
-    /// - ``SynthesisOptions/sampleRate`` is finite and at least 1.
+    /// - ``SynthesisOptions/sampleRate`` is from 1 through 16,777,216 Hz.
     ///
     /// A rate or a pitch that the model does not apply passes the check: the model ignores it.
     /// A model can also refuse a request that passes, such as one with a voice that it does not have.
@@ -420,16 +480,32 @@ extension SpeechSynthesisRequest {
     /// - Throws: A ``SpeechSynthesisError`` of the kind ``SpeechSynthesisError/Kind/unsupportedMarkup``,
     ///   ``SpeechSynthesisError/Kind/invalidText``, or ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
     public func validate(for capabilities: SpeechSynthesisCapabilities) throws {
+        try validateMarkup(for: capabilities)
+        guard text.string.contains(where: { !$0.isWhitespace }) else {
+            throw SpeechSynthesisError.invalidText("The text is empty.")
+        }
+        try validateOptions(for: capabilities)
+    }
+
+    /// Checks the parts of the request that do not depend on the string of the text:
+    /// the markup and the options, as ``validate(for:)`` checks them.
+    ///
+    /// The pipeline calls this method for a text that arrives in pieces, before it reads the text.
+    func validateMarkupAndOptions(for capabilities: SpeechSynthesisCapabilities) throws {
+        try validateMarkup(for: capabilities)
+        try validateOptions(for: capabilities)
+    }
+
+    private func validateMarkup(for capabilities: SpeechSynthesisCapabilities) throws {
         guard capabilities.markup.contains(text.markup) else {
             let accepted = capabilities.markup.map(\.rawValue).sorted().joined(separator: ", ")
             throw SpeechSynthesisError.unsupportedMarkup(
                 "The model does not accept \(text.markup.rawValue) markup. It accepts: \(accepted)."
             )
         }
-        guard text.string.contains(where: { !$0.isWhitespace }) else {
-            throw SpeechSynthesisError.invalidText("The text is empty.")
-        }
+    }
 
+    private func validateOptions(for capabilities: SpeechSynthesisCapabilities) throws {
         if let rate = options.rate {
             guard rate.isFinite, rate > 0 else {
                 throw SpeechSynthesisError.unsupportedConfiguration("The rate must be greater than 0; it is \(rate).")

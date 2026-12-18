@@ -55,7 +55,7 @@
     /// as ``SpeechSynthesizer/streamSynthesis(of:voice:options:)-(Text,_,_)`` defines it.
     /// It has the sentences that are ready then and follow each other in the text, with the same limits,
     /// and it does not wait for further text to fill the run.
-    /// The last sentence so far is not ready until the first letter of the next sentence arrives
+    /// The last sentence so far is not ready until the next sentence starts
     /// or the text ends, so it does wait for one of these.
     /// The synthesizer reads further text while the model speaks,
     /// so the sentences that become ready during a run share the next run.
@@ -106,9 +106,12 @@
     /// The vocoder's own level is low, and it differs from run to run:
     /// 72 measured streams of one run each were from -37.6 to -19.0 LUFS, with a median of -23.9.
     /// So the model gives a stream a gain and limits the peaks to -1.35 dB.
-    /// Each run starts with a gain of 9 dB. The model then measures the loudness of the run so far
+    /// Each run starts with a gain of 9 dB. The model then estimates the loudness of the run so far
     /// and moves the gain toward the loudness of a mastered file, by 3 dB in a second at most,
-    /// and within 3 to 21 dB. A pause does not move the gain.
+    /// and within 3 to 21 dB.
+    /// The estimate reads blocks of 5 ms and leaves out a pause after about its first half second.
+    /// It is not the measurement of the mastering, which reads blocks of 400 ms, so the two can differ.
+    /// A pause does not stop the gain: the gain goes on toward the value that the estimate asks for.
     /// Neither the gain nor the limiter reads a sample ahead, so the first audio is not later.
     /// The limiter carries on through every run of one stream, also when the text arrives in pieces.
     /// The limit is for the model's samples at 48 kHz: the synthesizer applies the volume
@@ -408,8 +411,9 @@
         /// The request's ``AssetInstallationRequest/downloadAndInstall()`` downloads the files
         /// into the Hugging Face cache and verifies the size and the SHA-256 digest of each.
         /// The total of the request's progress is the number of bytes of all the files,
-        /// so an app can ask the user before it starts the download.
-        /// A file that is already in the cache is verified and not downloaded again.
+        /// so an app can tell the user the most that the request downloads before it starts.
+        /// A file that is already in the cache is verified and not downloaded again,
+        /// and its bytes count in the progress without a transfer.
         /// Requests that run at the same time share one download.
         ///
         /// The cache is `~/.cache/huggingface/hub`, or the directory that
@@ -447,6 +451,8 @@
         ///
         /// The method checks the request as the synthesizer does,
         /// so a direct call gets the same errors for an empty text, unsupported markup, and options out of range.
+        /// A text with no letter and no digit, such as "!", is an error of the kind
+        /// ``SpeechSynthesisError/Kind/invalidText``, as it is for a text that arrives in pieces.
         /// It loads the weights unless they are loaded, which takes a second or two, and it never downloads.
         ///
         /// - Throws: A ``SpeechSynthesisError`` of the kind
@@ -606,7 +612,15 @@
             appliesStreamGain = !isWhole && custom?.mastersLoudness ?? true
 
             readsPauseTags = request.text.markup == .caramel
-            segments = Self.segments(of: request.text.string, keepingPauseTags: readsPauseTags)
+            let runs = Self.runs(of: request.text.string, keepingPauseTags: readsPauseTags)
+            // A character that the splitter cannot cut is an error before any audio of the text.
+            if let failure = runs.failure { throw failure }
+            segments = runs.texts
+            // The check of the request passes a text with a character that is not whitespace.
+            // A text with no letter and no digit has no run, and the model would return no audio for it.
+            guard !segments.isEmpty else {
+                throw SpeechSynthesisError.invalidText("The text has no letter and no digit to speak.")
+            }
         }
 
         /// The most sentences of one run.
@@ -621,31 +635,25 @@
         /// while they have no more characters together than the splitter's limit for one.
         /// So short sentences share a run, and the model reads them with the intonation of one text.
         ///
-        /// The splitter knows nothing of pause tags and control tokens. It cuts a long run of characters
-        /// with no whitespace at a count of characters, which can be inside one, and it does not return a part
-        /// with no letter and no digit, such as the ">" that ends a tag. So this function takes only the places
-        /// of the parts from the splitter. A part that starts inside a tag or a token starts after it,
-        /// and a part that ends inside one ends after it, so each is whole in one run, as the tokenizer reads it.
+        /// The splitter cuts a long run of characters with no whitespace at a count of characters.
+        /// It does not make that cut inside a pause tag that the model reads, or inside a control token:
+        /// the cut is after it, so each is whole in one run, as the tokenizer reads it.
+        /// A text that arrives in pieces has the same cuts, because the synthesizer's splitter
+        /// has the control tokens from ``CaramelSpeechSynthesisModel/wholeStrings``.
         static func segments(of text: String, keepingPauseTags: Bool) -> [String] {
-            var splitter = SentenceSplitter()
-            let found = splitter.add(text) + splitter.finish()
-            let units = Array(text.utf16)
-            let marks = CaramelTokenizer.markRanges(in: units, withPauseTags: keepingPauseTags)
-            /// The end of the tag or token that a place is inside, or the place.
-            func afterMark(_ place: Int) -> Int {
-                marks.first { $0.lowerBound < place && place < $0.upperBound }?.upperBound ?? place
-            }
-            var parts: [String] = []
-            for segment in found {
-                guard !marks.isEmpty else {
-                    parts.append(segment.text)
-                    continue
-                }
-                let start = afterMark(segment.offset)
-                let end = afterMark(segment.offset + segment.text.utf16.count)
-                guard start < end else { continue }
-                parts.append(String(decoding: units[start ..< end], as: UTF16.self))
-            }
+            runs(of: text, keepingPauseTags: keepingPauseTags).texts
+        }
+
+        /// Cuts a text into the texts of the runs, as ``segments(of:keepingPauseTags:)`` does.
+        ///
+        /// - Returns: The texts, and the splitter's error when one character of the text is longer
+        ///   than the splitter's limit of UTF-16 code units. The texts are then of the text before that character.
+        static func runs(
+            of text: String,
+            keepingPauseTags: Bool
+        ) -> (texts: [String], failure: SpeechSynthesisError?) {
+            var splitter = SentenceSplitter(wholeStrings: CaramelTokenizer.marks(withPauseTags: keepingPauseTags))
+            let parts = (splitter.add(text) + splitter.finish()).map(\.text)
 
             var runs: [String] = []
             var count = 0
@@ -660,7 +668,7 @@
                     count = 1
                 }
             }
-            return runs
+            return (runs, splitter.failure)
         }
     }
 
@@ -683,6 +691,22 @@
     extension CaramelSpeechSynthesisModel: SentenceJoiningModel {
         /// A run of sentences that wait in a text in pieces has the limit of a run of a whole text.
         var maximumSentencesPerRun: Int { CaramelPlan.maximumSentencesPerRun }
+    }
+
+    extension CaramelSpeechSynthesisModel: SettingsCheckingModel {
+        /// The checks of the plan: the voice, the language, and the ranges of the model's own options.
+        func checkSettings(of request: SpeechSynthesisRequest) throws {
+            // The plan checks the settings and cuts the text. A text of one letter passes its checks of the text.
+            var request = request
+            request.text = SpeechText("a", markup: request.text.markup)
+            _ = try CaramelPlan(request: request, capabilities: capabilities)
+        }
+    }
+
+    extension CaramelSpeechSynthesisModel: WholeStringModel {
+        /// The control tokens, which the tokenizer finds in plain text.
+        /// A text that arrives in pieces is plain, so its pause tags are text, and a cut can divide one.
+        var wholeStrings: [String] { CaramelTokenizer.marks(withPauseTags: false) }
     }
 
     extension CaramelSpeechSynthesisModel {

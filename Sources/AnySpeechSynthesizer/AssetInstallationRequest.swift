@@ -8,9 +8,12 @@ import Foundation
 /// The type has the same shape as the `AssetInstallationRequest` types
 /// of AnySpeechRecognizer and AnySoundIsolator.
 public final class AssetInstallationRequest: NSObject, ProgressReporting, Sendable {
-    /// The progress of the download.
+    /// The progress of the installation.
     ///
-    /// Before the download starts, the total is the number of bytes that the request downloads.
+    /// The total is the size of what the request installs, and not always the size of the download.
+    /// For Caramel-2, it is the number of bytes of all the model's files.
+    /// A file that is in the cache already counts in full without a transfer,
+    /// so the request can download less than the total, or nothing.
     public let progress: Progress
 
     private let install: @Sendable () async throws -> Void

@@ -211,7 +211,8 @@
             #expect(abs(gains[gains.count - 1] - gains[gains.count - 201]) < 0.1)
         }
 
-        /// A pause does not change the measure: silence leaves the gain where it is.
+        /// Silence before the first sound leaves the gain where it is, and a long pause does not add gain
+        /// beyond what the speech before it asked for.
         @Test func silenceDoesNotMoveTheGain() {
             var level = CaramelStreamLevel(sampleRate: Self.sampleRate)
             let silence = [Float](repeating: 0, count: 144_000)
@@ -224,6 +225,41 @@
             let after = gains(&spoken, silence + silence + silence).gains
             #expect(abs(after[after.count - 1] - before[before.count - 1]) < 0.3)
             #expect(abs(after[after.count - 1] - after[after.count - 201]) < 1e-6)
+        }
+
+        /// A pause does not stop the gain. After a short, quiet sound the gain is still on its way,
+        /// and it goes on through the pause, at its rate, toward the gain that the sound asked for.
+        @Test func gainGoesOnThroughAPauseAfterAShortSound() throws {
+            let rate = CaramelAutomaticGain.maximumRate
+            var level = CaramelStreamLevel(sampleRate: Self.sampleRate)
+            let sound = gains(&level, tone(peak: 0.01, seconds: 1)).gains
+            let pause = gains(&level, [Float](repeating: 0, count: 3 * 48_000)).gains
+            let start = try #require(sound.last)
+            // The values of the review: 11.73 dB after the sound, and 14.55 dB after one second of the pause.
+            #expect(abs(start - 11.73) < 0.05, "\(start) dB")
+            #expect(abs(pause[200] - 14.55) < 0.05, "\(pause[200]) dB")
+            #expect(greatestChangeInOneSecond(sound + pause) <= rate + 1e-9)
+            // The gain comes to rest in the pause, under its greatest value: silence alone asks for no gain.
+            let end = try #require(pause.last)
+            #expect(abs(end - pause[pause.count - 201]) < 0.05)
+            #expect(end < CaramelAutomaticGain.gainRange.upperBound - 1, "\(end) dB")
+            // The level that decides whether a block is speech falls slowly, so the first blocks of the pause
+            // are in the estimate, and the gain rests above the gain that the sound alone asks for:
+            // the guess of the start with the weight of 0.5 s, and the sound for 1 s.
+            let target = CaramelAutomaticGain.targetLoudness
+            let loudness = CaramelSignal.integratedLoudness(
+                tone(peak: 0.01, seconds: 2).map(Double.init),
+                sampleRate: Self.sampleRate
+            )
+            func power(_ loudness: Double) -> Double { pow(10, (loudness + 0.691) / 10) }
+            let guess = power(target - CaramelStreamLevel.gainInDecibels)
+            let prior = CaramelAutomaticGain.priorDuration
+            let asked = target - CaramelSignal.loudness(ofMeanSquare: (guess * prior + power(loudness)) / (prior + 1))
+            // The level falls by the 10 dB of the gate in 0.46 s, so that much silence is in the estimate.
+            let counted = CaramelAutomaticGain.momentaryTime * log(10)
+            let expected = asked + 10 * log10((prior + 1 + counted) / (prior + 1))
+            #expect(end > asked + 1, "\(end) and \(asked) dB")
+            #expect(abs(end - expected) < 0.2, "\(end) and \(expected) dB")
         }
 
         /// A new run starts as the first run did, whatever the run before was.

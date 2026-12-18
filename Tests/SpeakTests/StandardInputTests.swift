@@ -22,11 +22,14 @@ struct StandardInputTests {
 
     /// Starts the command with a pipe for its standard input.
     ///
-    /// - Parameter readyFile: A file that the command creates when it waits for standard input.
+    /// - Parameters:
+    ///   - readyFile: A file that the command creates when it waits for standard input.
+    ///   - standardInput: A file for the command's standard input, in place of the pipe.
     func start(
         arguments: [String],
         readyFile: URL? = nil,
-        output: Pipe? = nil
+        output: Pipe? = nil,
+        standardInput: FileHandle? = nil
     ) throws -> (process: Process, input: Pipe, errors: Pipe, exit: AsyncStream<Void>) {
         let process = Process()
         process.executableURL = Self.products.appending(path: "speak")
@@ -38,7 +41,7 @@ struct StandardInputTests {
         }
         let input = Pipe()
         let errors = Pipe()
-        process.standardInput = input
+        process.standardInput = standardInput ?? input
         process.standardOutput = output ?? FileHandle.nullDevice
         process.standardError = errors
         let (exit, finish) = AsyncStream<Void>.makeStream()
@@ -106,6 +109,44 @@ struct StandardInputTests {
         } when: {
             message.contains("no voice")
         }
+    }
+
+    /// A read of standard input that fails is an error of the command, with its message, and not a crash.
+    @Test func standardInputThatCannotBeReadIsAnError() async throws {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        // A read of a directory fails.
+        let descriptor = open(scratch.path, O_RDONLY)
+        try #require(descriptor >= 0)
+        let directory = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let (process, _, errors, exit) = try start(arguments: ["--output", output.path], standardInput: directory)
+        await waitForExit(of: process, exit)
+
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 1)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(message.hasPrefix("error: "), "\(message)")
+        #expect(message.split(separator: "\n").count == 1, "\(message)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
+    }
+
+    /// An option that the synthesizer refuses is an error before the command reads standard input,
+    /// so the command does not wait for input that it cannot speak.
+    @Test func anOptionOutOfRangeIsAnErrorBeforeStandardInputIsRead() async throws {
+        let scratch = try makeScratch()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let output = scratch.appending(path: "speech.wav")
+        let (process, input, errors, exit) = try start(arguments: ["--sample-rate", "0", "--output", output.path])
+        // The writing end of the pipe stays open, so a read of standard input does not end.
+        await waitForExit(of: process, exit)
+        withExtendedLifetime(input) {}
+
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 1)
+        let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(message.hasPrefix("error: The sample rate must be"), "\(message)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
     }
 
     @Test func aWordThatIsASubcommandIsSpokenWithTheSynthesizeSubcommand() async throws {
@@ -255,6 +296,26 @@ struct StandardInputTests {
             // The mastering brings the take to about -16 LUFS, which is over the vocoder's own level.
             #expect(level(mastered) > level(plain) + 1, "\(level(mastered)) and \(level(plain)) dBFS")
             #expect(abs(level(mastered) + 17) < 4, "\(level(mastered)) dBFS")
+        }
+
+        /// Steps or takes out of range are errors of the command line,
+        /// before the command reads standard input, which stays open here.
+        @Test(arguments: [["--steps", "1"], ["--steps", "65"], ["--takes", "0"], ["--takes", "5"]])
+        func stepsOrTakesOutOfRangeAreAnErrorBeforeStandardInputIsRead(flags: [String]) async throws {
+            let scratch = try makeScratch()
+            defer { try? FileManager.default.removeItem(at: scratch) }
+            let output = scratch.appending(path: "speech.wav")
+            let (process, input, errors, exit) = try start(
+                arguments: ["--model", "caramel"] + flags + ["--output", output.path]
+            )
+            await waitForExit(of: process, exit)
+            withExtendedLifetime(input) {}
+
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == 64)
+            let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(message.contains("must be from"), "\(message)")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.path).isEmpty)
         }
 
         /// A tone that is not one of the six is an error of the command line, before any synthesis.

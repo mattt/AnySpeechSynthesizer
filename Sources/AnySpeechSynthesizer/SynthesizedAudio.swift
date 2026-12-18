@@ -32,8 +32,9 @@ public struct SynthesizedAudio: Sendable, Equatable {
     /// gives `nil` until the engine has reported the first one.
     /// So `nil` for every piece, or for the one value of all the speech, means that the speech has no markers.
     /// The markers are in the order in which the model reported them.
-    /// Each marker is in the piece that has its frame.
-    /// A marker that the model reports late is in a later piece,
+    /// Each marker is in the piece that has its frame, also when the synthesizer changes the sample rate,
+    /// if the model reports it no later than the call after the one that returns the audio of the word.
+    /// A marker that the model reports later than that is in a later piece,
     /// so read ``WordMarker/framePosition`` and not the piece's position.
     public let wordMarkers: [WordMarker]?
 
