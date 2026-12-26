@@ -41,6 +41,7 @@ enum AudioFile {
     ///
     /// The location has its symbolic links resolved,
     /// so output through a link replaces the file that the link names and keeps the link.
+    /// If that file does not exist, the output creates it.
     /// The link and the file that it names must have the same extension,
     /// because the extension that the caller wrote selects the file type.
     static func destination(_ url: URL) throws -> URL {
@@ -50,7 +51,7 @@ enum AudioFile {
                 "\(url.lastPathComponent) must have the extension wav, caf, or m4a."
             )
         }
-        let location = url.resolvingSymlinksInPath().standardizedFileURL
+        let location = try resolvingLinks(in: url)
         guard location.pathExtension.lowercased() == fileExtension else {
             throw SpeechSynthesisError.unsupportedConfiguration(
                 "\(url.lastPathComponent) is a link to \(location.lastPathComponent), which has another extension."
@@ -61,6 +62,27 @@ enum AudioFile {
             throw SpeechSynthesisError.unsupportedConfiguration("\(url.lastPathComponent) is a directory.")
         }
         return location
+    }
+
+    /// Follows the symbolic links in a location, also when the file at the end does not exist.
+    ///
+    /// `resolvingSymlinksInPath()` returns a path unchanged when its last file does not exist,
+    /// so the method uses it for the directory and follows the last component itself.
+    ///
+    /// - Throws: A `POSIXError` with the code `ELOOP` for more links than the system follows,
+    ///   such as two links that name each other.
+    private static func resolvingLinks(in url: URL) throws -> URL {
+        var location = url
+        for _ in 0 ... MAXSYMLINKS {
+            let directory = location.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            location = directory.appending(path: location.lastPathComponent)
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: location.path) else {
+                return location
+            }
+            // A relative target starts at the directory that holds the link.
+            location = target.hasPrefix("/") ? URL(filePath: target) : directory.appending(path: target)
+        }
+        throw POSIXError(.ELOOP)
     }
 
     /// Creates a file whose type comes from the path extension of its location.
