@@ -10,10 +10,24 @@ enum AudioFile {
     /// It limits another rate to this range and reports no error, so the file would play at a wrong speed.
     static let writableSampleRates = 8_000.0 ... 192_000.0
 
-    /// Checks the sample rate that a caller asks for, before any work is done.
+    /// The sample rates of an M4A file, in hertz, which are those of the system's AAC encoder.
     ///
-    /// An M4A file has fewer rates, and the encoder reports the others at the first write.
-    static func checkSampleRate(_ sampleRate: Double) throws {
+    /// `kAudioFormatProperty_AvailableEncodeSampleRates` gives these rates on macOS 27.
+    /// With another rate, `AVAudioFile` writes a nearby one of these, or fails at the first write
+    /// with an error that does not name the rate.
+    static let aacSampleRates: [Double] = [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000]
+
+    /// Checks that a file can have a sample rate. The path extension of its location selects the file type.
+    static func checkSampleRate(_ sampleRate: Double, for url: URL) throws {
+        if url.pathExtension.lowercased() == "m4a" {
+            guard aacSampleRates.contains(sampleRate) else {
+                let rates = aacSampleRates.map { String(Int($0)) }.joined(separator: ", ")
+                throw SpeechSynthesisError.unsupportedConfiguration(
+                    "The sample rate of an m4a file must be one of \(rates) Hz; it is \(sampleRate)."
+                )
+            }
+            return
+        }
         guard writableSampleRates.contains(sampleRate) else {
             throw SpeechSynthesisError.unsupportedConfiguration(
                 "The sample rate of a file must be from \(Int(writableSampleRates.lowerBound)) "
@@ -59,6 +73,8 @@ enum AudioFile {
     /// - Throws: The error of `AVAudioFile`, unchanged, or a ``SpeechSynthesisError`` of the kind
     ///   ``SpeechSynthesisError/Kind/unsupportedConfiguration`` when the file cannot have the format's sample rate.
     static func create(_ url: URL, format: AVAudioFormat) throws -> AVAudioFile {
+        // The rate can be a model's own, which no earlier check has seen.
+        try checkSampleRate(format.sampleRate, for: url)
         var settings: [String: Any] = [
             AVSampleRateKey: format.sampleRate,
             AVNumberOfChannelsKey: Int(format.channelCount),
@@ -85,7 +101,7 @@ enum AudioFile {
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
-        // The rate can be a model's own, which no earlier check has seen.
+        // `AVAudioFile` can limit the rate with no error.
         guard file.processingFormat.sampleRate == format.sampleRate else {
             throw SpeechSynthesisError.unsupportedConfiguration(
                 "The file cannot have the sample rate \(format.sampleRate) Hz; "

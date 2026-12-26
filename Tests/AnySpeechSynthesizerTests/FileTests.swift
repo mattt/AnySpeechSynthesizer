@@ -135,6 +135,35 @@ struct FileTests {
         #expect(try TestAudio.read(url).sampleRate == sampleRate)
     }
 
+    @Test(arguments: [8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000])
+    func anM4AFileHoldsEachSampleRateOfTheEncoder(sampleRate: Double) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.m4a")
+        try await SpeechSynthesizer(model: FakeModel())
+            .synthesize("Hello.", to: url, options: SynthesisOptions(sampleRate: sampleRate))
+        #expect(try TestAudio.read(url).sampleRate == sampleRate)
+    }
+
+    @Test(arguments: [44_056, 96_000, 192_000])
+    func anM4AFileAtAnotherSampleRateIsRefused(sampleRate: Double) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.m4a")
+        // A rate from the options is refused before the model works.
+        let model = FakeModel()
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model)
+                .synthesize("Hello.", to: url, options: SynthesisOptions(sampleRate: sampleRate))
+        }
+        #expect(model.log.requests.isEmpty)
+        // A model's own rate is known when its first audio arrives.
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: FakeModel(sampleRate: sampleRate)).synthesize("Hello.", to: url)
+        }
+        #expect(try scratch.contents().isEmpty)
+    }
+
     @Test func aFileReplacesAnExistingFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
