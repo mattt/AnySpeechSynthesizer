@@ -113,11 +113,8 @@ public struct SpeechSynthesizer: Sendable {
         to destination: URL,
         options: SynthesisOptions = SynthesisOptions()
     ) async throws {
-        let location = try AudioFile.destination(destination)
         // Check the request before the temporary file exists, so that a refused request creates nothing.
-        try SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: .whole)
-            .validate(for: model.capabilities)
-        if let sampleRate = options.sampleRate { try AudioFile.checkSampleRate(sampleRate, for: location) }
+        let location = try checkFile(text, voice: voice, to: destination, options: options)
         try Task.checkCancellation()
         var staged = try StagedAudioFile(destination: location)
         do {
@@ -130,6 +127,25 @@ public struct SpeechSynthesizer: Sendable {
             staged.discard()
             throw error
         }
+    }
+
+    /// Checks everything about a file and its request that is known before the model works.
+    ///
+    /// The `speak` command calls this method before it reads a text that can take a long time to arrive.
+    ///
+    /// - Returns: The location that the output replaces.
+    @discardableResult
+    package func checkFile(
+        _ text: SpeechText,
+        voice: Voice? = nil,
+        to destination: URL,
+        options: SynthesisOptions
+    ) throws -> URL {
+        let location = try AudioFile.destination(destination)
+        try SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: .whole)
+            .validate(for: model.capabilities)
+        if let sampleRate = options.sampleRate { try AudioFile.checkSampleRate(sampleRate, for: location) }
+        return location
     }
 
     /// Speaks a plain text and writes the speech to an audio file.
