@@ -164,6 +164,29 @@ struct FileTests {
         #expect(try scratch.contents().isEmpty)
     }
 
+    /// The header of a WAV file has an integer for the sample rate, and the header of a CAF file has a `Float64`.
+    @Test func aFractionalSampleRateIsRefusedForAWAVFileAndKeptInACAFFile() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let options = SynthesisOptions(sampleRate: 22_050.5)
+        let model = FakeModel()
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model)
+                .synthesize("Hello.", to: scratch.file("speech.wav"), options: options)
+        }
+        #expect(model.log.requests.isEmpty)
+        // A model's own rate is known when its first audio arrives.
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: FakeModel(sampleRate: 22_050.5))
+                .synthesize("Hello.", to: scratch.file("speech.wav"))
+        }
+        #expect(try scratch.contents().isEmpty)
+
+        let url = scratch.file("speech.caf")
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url, options: options)
+        #expect(try TestAudio.read(url).sampleRate == 22_050.5)
+    }
+
     @Test func aFileReplacesAnExistingFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }

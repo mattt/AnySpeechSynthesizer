@@ -34,6 +34,12 @@ enum AudioFile {
                     + "through \(Int(writableSampleRates.upperBound)) Hz; it is \(sampleRate)."
             )
         }
+        // The header of a WAV file holds an integer, and `AVAudioFile` drops the fraction with no error.
+        guard url.pathExtension.lowercased() != "wav" || sampleRate == sampleRate.rounded() else {
+            throw SpeechSynthesisError.unsupportedConfiguration(
+                "The sample rate of a wav file must be a whole number of hertz; it is \(sampleRate)."
+            )
+        }
     }
 
     /// Checks a destination before any work is done,
