@@ -174,6 +174,17 @@ struct FileTests {
         #expect(try TestAudio.read(url).channels == [model.samples])
     }
 
+    @Test func aFileCanHaveTheLongestNameOfTheFileSystem() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        // A name can have 255 bytes, and the temporary file must not need a longer one.
+        let name = String(repeating: "a", count: 251) + ".caf"
+        let model = FakeModel()
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: scratch.file(name))
+        #expect(try TestAudio.read(scratch.file(name)).channels == [model.samples])
+        #expect(try scratch.contents() == [name])
+    }
+
     @Test func aFailureLeavesTheDestinationAsItWas() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }

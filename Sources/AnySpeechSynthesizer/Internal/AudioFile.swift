@@ -158,7 +158,8 @@ struct StagedAudioFile {
     /// - Throws: The error of the file system, such as a `CocoaError` for a directory that does not exist.
     init(destination: URL) throws {
         self.destination = destination
-        let name = ".\(destination.deletingPathExtension().lastPathComponent).\(UUID().uuidString)"
+        // The name does not contain the destination's name, which can have the greatest length that is allowed.
+        let name = ".speech.\(UUID().uuidString)"
         self.temporary = destination.deletingLastPathComponent()
             .appending(path: name)
             .appendingPathExtension(destination.pathExtension)
