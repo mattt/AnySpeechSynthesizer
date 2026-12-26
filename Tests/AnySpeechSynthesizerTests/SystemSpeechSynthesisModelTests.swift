@@ -230,6 +230,28 @@ struct SystemSpeechSynthesisModelTests {
         expectSpeech(audio)
     }
 
+    @Test func aLanguageWithARegionSelectsAVoiceForThatRegion() async throws {
+        // Without the region, the system chooses between the regions of a language by a rule of its own.
+        let languages = Set(try await synthesizer.voices().flatMap(\.languages)).filter { $0.region != nil }
+        let regions = Dictionary(grouping: languages, by: \.languageCode).filter { $0.value.count > 1 }
+        guard !regions.isEmpty else {
+            withKnownIssue("The machine has no language with voices for two regions.") {
+                Issue.record("No language has voices for two regions.")
+            }
+            return
+        }
+        for language in regions.values.joined() {
+            let utterance = try SystemSpeechSynthesisModel.utterance(
+                for: SpeechSynthesisRequest(
+                    text: SpeechText(Self.sentence),
+                    options: SynthesisOptions(language: language)
+                )
+            )
+            let voice = SpeechSynthesizer.Voice(try #require(utterance.voice))
+            #expect(voice.supports(language), "\(language.maximalIdentifier) gave \(voice.id)")
+        }
+    }
+
     // MARK: - Errors
 
     @Test func anUnknownVoiceIsAnError() async throws {
