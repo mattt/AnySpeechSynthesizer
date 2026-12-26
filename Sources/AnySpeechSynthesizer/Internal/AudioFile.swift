@@ -5,6 +5,23 @@ enum AudioFile {
     /// The path extensions of the file types that the synthesizer writes.
     static let writableExtensions: Set<String> = ["wav", "caf", "m4a"]
 
+    /// The sample rates that `AVAudioFile` writes, in hertz.
+    ///
+    /// It limits another rate to this range and reports no error, so the file would play at a wrong speed.
+    static let writableSampleRates = 8_000.0 ... 192_000.0
+
+    /// Checks the sample rate that a caller asks for, before any work is done.
+    ///
+    /// An M4A file has fewer rates, and the encoder reports the others at the first write.
+    static func checkSampleRate(_ sampleRate: Double) throws {
+        guard writableSampleRates.contains(sampleRate) else {
+            throw SpeechSynthesisError.unsupportedConfiguration(
+                "The sample rate of a file must be from \(Int(writableSampleRates.lowerBound)) "
+                    + "through \(Int(writableSampleRates.upperBound)) Hz; it is \(sampleRate)."
+            )
+        }
+    }
+
     /// Checks a destination before any work is done,
     /// and returns the location that the output replaces.
     ///
@@ -39,7 +56,8 @@ enum AudioFile {
     /// A CAF file holds Float32 samples, so it holds the synthesizer's output exactly.
     /// An M4A file holds AAC, which is smaller and not exact.
     ///
-    /// - Throws: The error of `AVAudioFile`, unchanged.
+    /// - Throws: The error of `AVAudioFile`, unchanged, or a ``SpeechSynthesisError`` of the kind
+    ///   ``SpeechSynthesisError/Kind/unsupportedConfiguration`` when the file cannot have the format's sample rate.
     static func create(_ url: URL, format: AVAudioFormat) throws -> AVAudioFile {
         var settings: [String: Any] = [
             AVSampleRateKey: format.sampleRate,
@@ -61,12 +79,20 @@ enum AudioFile {
         default:
             settings[AVFormatIDKey] = kAudioFormatMPEG4AAC
         }
-        return try AVAudioFile(
+        let file = try AVAudioFile(
             forWriting: url,
             settings: settings,
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
+        // The rate can be a model's own, which no earlier check has seen.
+        guard file.processingFormat.sampleRate == format.sampleRate else {
+            throw SpeechSynthesisError.unsupportedConfiguration(
+                "The file cannot have the sample rate \(format.sampleRate) Hz; "
+                    + "the nearest rate is \(file.processingFormat.sampleRate) Hz."
+            )
+        }
+        return file
     }
 }
 

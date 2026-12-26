@@ -88,6 +88,53 @@ struct FileTests {
         #expect(abs(TestAudio.level(file.channels[0]) - TestAudio.level(model.samples)) < 0.05)
     }
 
+    @Test(arguments: ["wav", "caf", "m4a"], [4_000, 7_999.5, 192_000.5, 384_000])
+    func aSampleRateThatAFileCannotHoldIsRefusedBeforeTheModelWorks(
+        fileExtension: String,
+        sampleRate: Double
+    ) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let model = FakeModel()
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model).synthesize(
+                "Hello.",
+                to: scratch.file("speech.\(fileExtension)"),
+                options: SynthesisOptions(sampleRate: sampleRate)
+            )
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try scratch.contents().isEmpty)
+    }
+
+    @Test(arguments: ["wav", "caf", "m4a"], [4_000, 200_000])
+    func aModelsSampleRateThatAFileCannotHoldIsAnError(fileExtension: String, sampleRate: Double) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.\(fileExtension)")
+        try Data("old".utf8).write(to: url)
+        let synthesizer = SpeechSynthesizer(model: FakeModel(sampleRate: sampleRate))
+        await expectError(.unsupportedConfiguration) {
+            try await synthesizer.synthesize("Hello.", to: url)
+        }
+        #expect(try Data(contentsOf: url) == Data("old".utf8))
+        #expect(try scratch.contents() == ["speech.\(fileExtension)"])
+
+        // A rate from the options replaces the model's rate, so the file can hold the speech.
+        try await synthesizer.synthesize("Hello.", to: url, options: SynthesisOptions(sampleRate: 24_000))
+        #expect(try TestAudio.read(url).sampleRate == 24_000)
+    }
+
+    @Test(arguments: ["wav", "caf"], [8_000, 192_000])
+    func aFileHoldsTheLowestAndTheHighestSampleRate(fileExtension: String, sampleRate: Double) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let url = scratch.file("speech.\(fileExtension)")
+        try await SpeechSynthesizer(model: FakeModel())
+            .synthesize("Hello.", to: url, options: SynthesisOptions(sampleRate: sampleRate))
+        #expect(try TestAudio.read(url).sampleRate == sampleRate)
+    }
+
     @Test func aFileReplacesAnExistingFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
