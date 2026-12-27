@@ -78,6 +78,12 @@ public struct SpeechSynthesizer: Sendable {
     /// A destination cannot be a directory.
     /// A destination that is a symbolic link must have the extension of the file that it names.
     ///
+    /// The sample rate of a `wav` or `caf` file is from 8,000 through 192,000 Hz.
+    /// An `m4a` file has one of the rates of the AAC encoder:
+    /// 8,000, 11,025, 12,000, 16,000, 22,050, 24,000, 32,000, 44,100, or 48,000 Hz.
+    /// Another rate, from ``SynthesisOptions/sampleRate`` or from the model, is an error of the kind
+    /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``.
+    ///
     /// Before the model does any work, the synthesizer checks the destination and the text,
     /// and creates an empty temporary file in the destination's directory.
     /// A directory that does not exist, or that cannot be written to, is an error at that point.
@@ -110,6 +116,7 @@ public struct SpeechSynthesizer: Sendable {
         // Check the request before the temporary file exists, so that a refused request creates nothing.
         try SpeechSynthesisRequest(text: text, voice: voice, options: options, delivery: .whole)
             .validate(for: model.capabilities)
+        if let sampleRate = options.sampleRate { try AudioFile.checkSampleRate(sampleRate, for: location) }
         try Task.checkCancellation()
         var staged = try StagedAudioFile(destination: location)
         do {
