@@ -78,7 +78,8 @@ public struct SpeechSynthesizer: Sendable {
     /// A destination cannot be a directory.
     /// A destination that is a symbolic link must have the extension of the file that it names.
     ///
-    /// The sample rate of a `wav` or `caf` file is from 8,000 through 192,000 Hz.
+    /// The sample rate of a `wav` or `caf` file is from 8,000 through 192,000 Hz,
+    /// and that of a `wav` file is a whole number.
     /// An `m4a` file has one of the rates of the AAC encoder:
     /// 8,000, 11,025, 12,000, 16,000, 22,050, 24,000, 32,000, 44,100, or 48,000 Hz.
     /// Another rate, from ``SynthesisOptions/sampleRate`` or from the model, is an error of the kind

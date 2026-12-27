@@ -164,6 +164,29 @@ struct FileTests {
         #expect(try scratch.contents().isEmpty)
     }
 
+    /// The header of a WAV file has an integer for the sample rate, and the header of a CAF file has a `Float64`.
+    @Test func aFractionalSampleRateIsRefusedForAWAVFileAndKeptInACAFFile() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let options = SynthesisOptions(sampleRate: 22_050.5)
+        let model = FakeModel()
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model)
+                .synthesize("Hello.", to: scratch.file("speech.wav"), options: options)
+        }
+        #expect(model.log.requests.isEmpty)
+        // A model's own rate is known when its first audio arrives.
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: FakeModel(sampleRate: 22_050.5))
+                .synthesize("Hello.", to: scratch.file("speech.wav"))
+        }
+        #expect(try scratch.contents().isEmpty)
+
+        let url = scratch.file("speech.caf")
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url, options: options)
+        #expect(try TestAudio.read(url).sampleRate == 22_050.5)
+    }
+
     @Test func aFileReplacesAnExistingFile() async throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
@@ -172,6 +195,17 @@ struct FileTests {
         let model = FakeModel()
         try await SpeechSynthesizer(model: model).synthesize("Hello.", to: url)
         #expect(try TestAudio.read(url).channels == [model.samples])
+    }
+
+    @Test func aFileCanHaveTheLongestNameOfTheFileSystem() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        // A name can have 255 bytes, and the temporary file must not need a longer one.
+        let name = String(repeating: "a", count: 251) + ".caf"
+        let model = FakeModel()
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: scratch.file(name))
+        #expect(try TestAudio.read(scratch.file(name)).channels == [model.samples])
+        #expect(try scratch.contents() == [name])
     }
 
     @Test func aFailureLeavesTheDestinationAsItWas() async throws {
@@ -387,6 +421,78 @@ struct FileTests {
         #expect(try TestAudio.read(target).channels == [model.samples])
         #expect(try scratch.contents() == ["folder", "link.caf"])
         #expect(try FileManager.default.contentsOfDirectory(atPath: scratch.file("folder").path) == ["target.caf"])
+    }
+
+    @Test(arguments: [false, true])
+    func aLinkToAFileThatDoesNotExistKeepsTheLinkAndCreatesItsTarget(isRelative: Bool) async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        // The first link is reached through a link to its directory, and it names a second link.
+        // A relative target starts at the directory that holds the link, and not at the path to it.
+        try FileManager.default.createDirectory(at: scratch.file("a/b"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: scratch.file("folder").path,
+            withDestinationPath: scratch.file("a/b").path
+        )
+        let targets =
+            isRelative
+            ? ["../second.caf", "target.caf"]
+            : [scratch.file("a/second.caf").path, scratch.file("a/target.caf").path]
+        try FileManager.default.createSymbolicLink(
+            atPath: scratch.file("a/b/link.caf").path,
+            withDestinationPath: targets[0]
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: scratch.file("a/second.caf").path,
+            withDestinationPath: targets[1]
+        )
+        let model = FakeModel()
+
+        try await SpeechSynthesizer(model: model).synthesize("Hello.", to: scratch.file("folder/link.caf"))
+        #expect(try TestAudio.read(scratch.file("a/target.caf")).channels == [model.samples])
+        #expect(
+            try FileManager.default.destinationOfSymbolicLink(atPath: scratch.file("a/b/link.caf").path) == targets[0]
+        )
+        #expect(
+            try FileManager.default.destinationOfSymbolicLink(atPath: scratch.file("a/second.caf").path) == targets[1]
+        )
+        #expect(try scratch.contents() == ["a", "folder"])
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: scratch.file("a").path).sorted()
+                == ["b", "second.caf", "target.caf"]
+        )
+    }
+
+    @Test func aLinkToAMissingFileWithAnotherExtensionIsRefused() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let link = scratch.file("link.wav")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: scratch.file("target.caf"))
+        let model = FakeModel()
+
+        await expectError(.unsupportedConfiguration) {
+            try await SpeechSynthesizer(model: model).synthesize("Hello.", to: link)
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try scratch.contents() == ["link.wav"])
+    }
+
+    @Test func linksThatNameEachOtherAreAnErrorBeforeTheModelWorks() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let link = scratch.file("one.wav")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "two.wav")
+        try FileManager.default.createSymbolicLink(atPath: scratch.file("two.wav").path, withDestinationPath: "one.wav")
+        let model = FakeModel()
+        do {
+            try await SpeechSynthesizer(model: model).synthesize("Hello.", to: link)
+            Issue.record("No error was thrown.")
+        } catch {
+            #expect((error as? POSIXError)?.code == .ELOOP, "\(error)")
+        }
+        #expect(model.log.requests.isEmpty)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == "two.wav")
+        #expect(try scratch.contents() == ["one.wav", "two.wav"])
     }
 
     @Test func aDirectoryThatDoesNotExistIsAnErrorBeforeTheModelWorks() async throws {
