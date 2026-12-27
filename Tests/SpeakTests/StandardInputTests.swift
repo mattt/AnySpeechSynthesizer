@@ -197,6 +197,24 @@ struct StandardInputTests {
         #expect(message.isEmpty)
     }
 
+    /// Without its region, the language of a voice for `fr-FR` reads as `fr`,
+    /// for which the system can select a voice for `fr-CA`.
+    @Test func theListOfVoicesHasTheRegionOfEachVoice() async throws {
+        let output = Pipe()
+        let (process, _, _, exit) = try start(arguments: ["voices"], output: output)
+        // The list can be longer than the pipe's buffer, so read it before the wait for the exit.
+        let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        await waitForExit(of: process, exit)
+
+        #expect(process.terminationStatus == 0)
+        for line in printed.split(separator: "\n") {
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            try #require(fields.count == 5, "\(line)")
+            let voice = try #require(AVSpeechSynthesisVoice(identifier: fields[0]))
+            #expect(fields[2] == voice.language, "\(line)")
+        }
+    }
+
     /// Runs the command with a text argument and an output file, and returns its status, its messages,
     /// and the names of the files that it left.
     private func run(_ arguments: [String]) async throws -> (status: Int32, message: String, names: [String]) {

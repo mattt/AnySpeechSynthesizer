@@ -245,6 +245,14 @@ enum SpeechPlayer {
 /// The engine stops itself when the output device changes its format, such as on a route change.
 /// The output reports that as an interruption, and ``isRunning`` is then `false`.
 final class EngineSpeechOutput: SpeechOutput {
+    /// The highest sample rate that the output plays, in hertz.
+    ///
+    /// `AVAudioEngine` raises an Objective-C exception, which Swift cannot catch,
+    /// when it connects a player at a rate that is too high.
+    /// On macOS 27, it accepts 2,500,000 Hz and raises the exception at 3,000,000 Hz.
+    /// The limit is far below that, and above any rate of real speech.
+    static let maximumSampleRate = 384_000.0
+
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private var record: PlaybackRecord?
@@ -253,6 +261,12 @@ final class EngineSpeechOutput: SpeechOutput {
     var isRunning: Bool { engine.isRunning }
 
     func start(format: AVAudioFormat, record: PlaybackRecord) throws {
+        guard format.sampleRate <= Self.maximumSampleRate else {
+            throw SpeechSynthesisError.unsupportedConfiguration(
+                "The sample rate for playback must be at most \(Int(Self.maximumSampleRate)) Hz; "
+                    + "it is \(format.sampleRate)."
+            )
+        }
         self.record = record
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)

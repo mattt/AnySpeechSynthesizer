@@ -228,7 +228,7 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
             }
             utterance.voice = systemVoice
         } else if let language = options.language {
-            guard let systemVoice = AVSpeechSynthesisVoice(language: language.minimalIdentifier) else {
+            guard let systemVoice = Self.systemVoice(for: language) else {
                 throw SpeechSynthesisError.unsupportedLanguage(
                     "The system has no voice for the language \(language.minimalIdentifier)."
                 )
@@ -244,6 +244,20 @@ public struct SystemSpeechSynthesisModel: SpeechSynthesisModel {
         // The package applies the volume, because the utterance's volume is not the same gain for every voice.
         utterance.volume = 1
         return utterance
+    }
+
+    /// Returns the system's voice for a language, or `nil` when it has none.
+    ///
+    /// The minimal identifier has no region when the region is the usual one for the language,
+    /// so `fr-FR` becomes `fr`, for which the system can choose a voice for `fr-CA`.
+    /// The method therefore asks with the region first when the language names one.
+    private static func systemVoice(for language: Locale.Language) -> AVSpeechSynthesisVoice? {
+        if let code = language.languageCode, let region = language.region,
+            let voice = AVSpeechSynthesisVoice(language: "\(code.identifier)-\(region.identifier)")
+        {
+            return voice
+        }
+        return AVSpeechSynthesisVoice(language: language.minimalIdentifier)
     }
 
     /// The speed that each utterance rate gave, as a multiple of the speed at the default rate.
