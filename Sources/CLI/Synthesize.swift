@@ -100,17 +100,23 @@ struct Synthesize: CancellableCommand {
         #endif
         let voice = voice.map { SpeechSynthesizer.Voice(id: $0) }
         let synthesizer = model.synthesizer()
+        let destination = output.map { URL(fileURLWithPath: $0) }
         var string = text.joined(separator: " ")
         if text.isEmpty {
-            // Standard input can stay open for a long time. The markup and the options are known now,
+            // Standard input can stay open for a long time. The markup, the options, and the file are known now,
             // so the command checks them first, with a text that passes the check of the text.
-            let request = SpeechSynthesisRequest(text: SpeechText("a", markup: textMarkup), options: options)
-            try request.validate(for: synthesizer.model.capabilities)
+            let sample = SpeechText("a", markup: textMarkup)
+            if let destination {
+                try synthesizer.checkFile(sample, to: destination, options: options)
+            } else {
+                try SpeechSynthesisRequest(text: sample, options: options)
+                    .validate(for: synthesizer.model.capabilities)
+            }
             string = String(decoding: try await StandardInput.readToEnd(), as: UTF8.self)
         }
         let speech = SpeechText(string, markup: textMarkup)
-        if let output {
-            try await synthesizer.synthesize(speech, voice: voice, to: URL(fileURLWithPath: output), options: options)
+        if let destination {
+            try await synthesizer.synthesize(speech, voice: voice, to: destination, options: options)
         } else {
             try await synthesizer.speak(speech, voice: voice, options: options)
         }
