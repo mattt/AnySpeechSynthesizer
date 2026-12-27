@@ -6,8 +6,8 @@ import Testing
 
 /// Tests of playback, with an output that the tests control. They play no sound.
 ///
-/// The default output, which uses `AVAudioEngine`, has no test:
-/// a test cannot change the output device, and a CI runner can have none.
+/// The default output, which uses `AVAudioEngine`, has a test only for a format that it refuses
+/// before it uses the engine: a test cannot change the output device, and a CI runner can have none.
 @Suite(.timeLimit(.minutes(1)))
 struct PlaybackTests {
     /// A stream of a tone in pieces of one second.
@@ -199,5 +199,15 @@ struct PlaybackTests {
         try await TestAudio.wait { model.log.blocked == 1 }
         output.interrupt()
         #expect(try await TestAudio.result(of: task).get() == false)
+    }
+    // The engine raises an exception for these rates, which ends the process.
+    @Test(arguments: [3_000_000, PCM.maximumSampleRate])
+    func theDefaultOutputRefusesASampleRateThatTheEngineCannotPlay(sampleRate: Double) async throws {
+        let format = try PCM.floatFormat(sampleRate: sampleRate, channelCount: 1, kind: .invalidResult)
+        let output = EngineSpeechOutput()
+        await expectError(.unsupportedConfiguration) {
+            try output.start(format: format, record: PlaybackRecord())
+        }
+        #expect(!output.isRunning)
     }
 }

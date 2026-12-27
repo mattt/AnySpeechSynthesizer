@@ -374,6 +374,9 @@ public struct SpeechSynthesizer: Sendable {
     /// such as when the output device changes, the method stops and throws an error of the kind
     /// ``SpeechSynthesisError/Kind/playbackInterrupted``. It does not start the speech again.
     ///
+    /// A sample rate above 384,000 Hz is an error of the kind
+    /// ``SpeechSynthesisError/Kind/unsupportedConfiguration``, after the model has made its first audio.
+    ///
     /// On iOS, the method uses the app's audio session and does not set its category.
     /// Set a category that plays audio, such as `playback`, before you call the method.
     /// Starting the audio engine can activate the session.
