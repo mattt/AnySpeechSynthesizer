@@ -101,3 +101,51 @@ An application that is built with the MLX package trait contains the adapted
 code above in compiled form, with the loudness meter adapted from pyloudnorm.
 It must include the Apache License, the notice above, and pyloudnorm's license
 with the application, also when its users download the weights themselves.
+
+scripts/zonos3_server.py and scripts/zonos3_generation.py adapt code from
+the ZONOS3-Small port in MLX Audio
+(https://github.com/Neywa-Labs/mlx-audio,
+revision aa7e5db8f4955253d0fe167ee0089e90db2f29c2).
+In mlx_audio/tts/models/zonos3_small, the sources are lm.py and model.py.
+
+- zonos3_server.py adapts LatentMoE from lm.py to load the selected experts
+  from disk into a cache.
+- zonos3_generation.py adapts Model._speak from model.py to process each
+  prompt in turn with the same cache and to preserve inline directions.
+
+The MLX Audio port adapts Zyphra's ZONOS3-Small inference engine
+(https://github.com/Zyphra/ZONOS3-Small, Apache License, Version 2.0).
+For classifier-free guidance, zonos3_generation.py implements Zyphra's
+guided_logits from zonos3/sampling.py in MLX.
+
+The Swift package does not include the Python server or the model weights.
+The server uses Jamshoot's conversion of ZONOS3-Small and the ZAC 1 decoder
+(Copyright (c) 2026 Zyphra, Inc., Apache License, Version 2.0).
+The conversion quantizes the expert weights to 3 bits.
+The weights and their license and notice are available separately from
+https://huggingface.co/Jamshoot/ZONOS3-Small-3bit-MLX
+at revision 93e97524afd452c75a4817fa8ab03fd4c6843348.
+
+MLX Audio has the following license.
+
+    MIT License
+
+    Copyright (c) 2024 Prince Canuma
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
