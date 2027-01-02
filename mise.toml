@@ -34,6 +34,38 @@ description = "Run the tests with the MLX trait and its GPU tests, which need no
 env = { ENABLE_MLX_TESTS = "1" }
 run = "mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX"
 
+[tasks."build:zonos3"]
+description = "Build the library and the speak command with the ZONOS3 trait"
+run = "mise run _swift -- build --only-use-versions-from-resolved-file --traits ZONOS3"
+
+[tasks."test:zonos3"]
+description = "Test ZONOS3 with a stub (set ZONOS3_SERVER_URL to also test a running server)"
+run = "mise run _swift -- test --only-use-versions-from-resolved-file --traits ZONOS3 --filter Zonos3"
+
+[tasks."test:zonos3-server"]
+description = "Test the ZONOS3 server on Apple silicon (downloads Python packages, no weights)"
+run = "uv run --no-project --python '>=3.12' --with-requirements scripts/zonos3_server.py scripts/test_zonos3_server.py"
+
+[tasks."prepare:zonos3"]
+description = "Download and verify the 3-bit ZONOS3-Small checkpoint (33 GB) in ZONOS3_WEIGHTS_DIR"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${ZONOS3_WEIGHTS_DIR:?set it to a directory for the checkpoint}"
+uvx --from huggingface_hub hf download Jamshoot/ZONOS3-Small-3bit-MLX \
+    --revision 93e97524afd452c75a4817fa8ab03fd4c6843348 \
+    --local-dir "$ZONOS3_WEIGHTS_DIR" --include '*.safetensors' --include '*.json' \
+    --include 'LICENSE*' --include NOTICE --include SHA256SUMS
+cd "$ZONOS3_WEIGHTS_DIR"
+echo "1b3ced3fe52540ebd54b346e3579aaffd709a2dd4384dd80293c6c8777b258da  SHA256SUMS" | shasum -a 256 -c -
+grep -E '  (.*\.(safetensors|json)|LICENSE.*|NOTICE)$' SHA256SUMS | shasum -a 256 -c -
+'''
+
+[tasks."serve:zonos3"]
+description = "Serve ZONOS3-Small at 3 bits from the directory in ZONOS3_WEIGHTS_DIR (downloads Python packages, and no weights)"
+run = 'uv run --no-project scripts/zonos3_server.py --weights "${ZONOS3_WEIGHTS_DIR:?set it to the directory of the checkpoint}"'
+
 [tasks."prepare:caramel"]
 description = "Download and verify the files of Caramel-2 (2.4 GB) in the Hugging Face cache"
 run = "mise run _swift:mlx -- run --only-use-versions-from-resolved-file --traits MLX speak prepare --model caramel"

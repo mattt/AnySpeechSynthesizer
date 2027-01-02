@@ -15,6 +15,8 @@ The default `SystemSpeechSynthesisModel` uses Apple's built-in
 `AVSpeechSynthesizer` without a download.
 The `MLX` trait adds `CaramelSpeechSynthesisModel` for
 [Caramel-2](https://huggingface.co/naklecha/caramel-2).
+The `ZONOS3` trait adds `Zonos3SpeechSynthesisModel` for
+[ZONOS3-Small](#zonos3-small) with a local Python server.
 Switch engines by passing another `SpeechSynthesisModel` to `SpeechSynthesizer`.
 Synthesis calls stay the same.
 
@@ -29,6 +31,9 @@ turns speech into text.
 Caramel-2 runs only on Macs with Apple silicon.
 Install the Metal toolchain with `xcodebuild -downloadComponent MetalToolchain`.
 Command-line builds need SwiftPM support for MLX's Metal shaders.
+
+The [ZONOS3-Small server](#start-the-server) needs a Mac with Apple silicon
+and 33 GB of model files.
 
 ## Installation
 
@@ -253,7 +258,8 @@ try await synthesizer.speak(.ssml("<speak>One <break time=\"500ms\"/> two.</spea
 `capabilities.markup` lists formats such as `plain`, `ssml`,
 and [Caramel-2's pause tags](#text-and-pauses).
 Unsupported markup throws `unsupportedMarkup` before synthesis.
-In plain text, models ignore tag meanings and decide how to pronounce them.
+ZONOS3-Small interprets directions in brackets in plain text.
+The other models ignore tag meanings in plain text and decide how to pronounce them.
 
 ### Choose a model
 
@@ -338,7 +344,8 @@ With `MLX`, Caramel-2 accepts `caramel` (`SpeechText.caramel`).
 Each model rejects the other's markup with `unsupportedMarkup`
 without stripping the tags.
 
-Only Caramel-2 uses `--seed`, `--steps`, and the following options.
+Caramel-2 and [ZONOS3-Small](#direct-a-reading) both accept `--seed`.
+Only Caramel-2 uses `--steps` and the following options.
 
 - `--tone` accepts only `normal`, `thinking`, `happy`, `excited`, `serious`,
   or `shout`.
@@ -635,6 +642,114 @@ The package downloads the weights and doesn't include them.
 If you bundle or host them, you also distribute them
 and must include Caramel-2's `LICENSE` and `NOTICE` files with them.
 
+### ZONOS3-Small
+
+Use `Zonos3SpeechSynthesisModel` to direct a reading with instructions,
+inline cues, and an optional reference recording.
+The Swift client streams 44.1 kHz mono audio from a Python server on your Mac.
+The server uses [MLX Audio](https://github.com/Neywa-Labs/mlx-audio)
+and [Jamshoot's 3-bit conversion of ZONOS3-Small](https://huggingface.co/Jamshoot/ZONOS3-Small-3bit-MLX).
+On a Mac with 36 GB of memory, generation is slower than playback.
+Write a file if you want to hear the speech without interruptions.
+
+#### Start the server
+
+Use a Mac with Apple silicon, [mise](https://mise.jdx.dev/),
+[uv](https://docs.astral.sh/uv/), and room for 33 GB of model files.
+Run these commands in a checkout of this repository.
+
+```sh
+export ZONOS3_WEIGHTS_DIR="$HOME/Models/ZONOS3-Small-3bit-MLX"
+mise run prepare:zonos3
+mise run serve:zonos3
+```
+
+The first task downloads the [checkpoint](https://huggingface.co/Jamshoot/ZONOS3-Small-3bit-MLX/tree/93e97524afd452c75a4817fa8ab03fd4c6843348)
+and verifies the files against its SHA-256 manifest.
+Skip that task if you already have the files.
+The second task installs Python dependencies and starts the server at
+`http://127.0.0.1:8093`.
+The server handles one request at a time.
+`isAvailable` doesn't contact the server.
+Use `try await synthesizer.voices()` or `speak status --model zonos3`
+to check the connection.
+
+The server reads expert weights from disk as the model selects them.
+Use a fast local drive.
+By default, the server keeps 32 experts per layer in memory.
+It stops if memory pressure becomes critical or system swap usage grows
+by more than 512 MB, including swap used by other processes.
+To use less memory, try `mise run serve:zonos3 -- --slots 16`.
+
+#### Direct a reading
+
+Enable the `ZONOS3` package trait.
+The client doesn't require the `MLX` trait.
+
+```swift
+let synthesizer = SpeechSynthesizer(model: Zonos3SpeechSynthesisModel())
+var options = SynthesisOptions()
+options[custom: Zonos3SpeechSynthesisModel.self] = .init(
+    instructions: "Amused, whispering a secret at first, then laughing out loud.",
+    seed: 11
+)
+let text = "[soft, exasperated sigh] [whispering conspiratorially] The kettle has opinions again... "
+    + "[bursts out laughing] [louder, still laughing] and this time, "
+    + "[incredulous emphasis] the neighbors can hear them!"
+try await synthesizer.synthesize(text, to: URL(filePath: "kettle.wav"), options: options)
+```
+
+Put the direction just before the words it applies to.
+The model interprets square brackets in plain text.
+Keep each cue on one line with up to 80 characters inside the brackets
+so the server can apply tag guidance.
+It infers the language and ignores `language`, `rate`, and `pitch`.
+Use `instructions` to describe the voice, pace, or pitch.
+
+For a consistent voice across requests, start the server with a recording
+that you have permission to use.
+Give it at least one second of speech.
+The server uses up to 240 seconds.
+If you have a transcript, put it beside the recording as `reference.wav.txt`.
+
+```sh
+mise run serve:zonos3 -- --add-voice reader=reference.wav
+```
+
+In another terminal, use the name of the recording as the voice identifier.
+
+```sh
+swift run --traits ZONOS3 speak --model zonos3 --voice reader --seed 11 \
+    --instructions "Amused, whispering a secret at first, then laughing out loud." \
+    --output secret.wav "[whispering conspiratorially] The kettle has opinions again... [bursts out laughing]"
+```
+
+Without a recording, the model can change speakers between requests,
+including between sentences when text arrives in pieces.
+A seed fixes the starting point for sampling.
+Changing the recording, instructions, or server settings can change the result.
+
+| Custom option | Server default | Effect |
+| --- | --- | --- |
+| `referenceGuidance` | 1.4 | Emphasizes the reference recording. |
+| `instructionGuidance` | 2 | Emphasizes the instructions. |
+| `tagGuidance` | 1.5 | Emphasizes inline directions. |
+| `temperature` | 0.75 | Controls sampling randomness, from 0 through 2. |
+| `topP` | 0.5 | Sets the cumulative probability threshold from 0 through 1. Zero always selects the most likely token. |
+| `pauses` | `true` | Asks for pauses of 0.35 seconds or more only where marked. A tag such as `[pause:1.5]` also enables this mode. |
+| `maximumDuration` | Based on text length | Limits each request to a positive number of seconds, up to 600. |
+
+Each guidance scale accepts 1 through 5.
+For each condition present with a scale above 1,
+the server runs the model once more per step.
+It compares the result with and without that condition.
+Set a scale to 1 to save that work while keeping the cue in the prompt.
+
+For long passages, send text in pieces.
+If the model hits its own time limit, the request fails.
+An explicit `maximumDuration` lets the server stop early and return the audio
+it has generated so far.
+
 ### Custom models
 
 Implement `SpeechSynthesisModel` for configuration
@@ -733,6 +848,11 @@ MLX tasks require Apple silicon and the Metal toolchain.
 | `mise run test:parity` | Compare the Caramel-2 port with tensors from Cloudy's Python code. Needs the files from `prepare:caramel`, and runs `reference:caramel`. |
 | `mise run reference:caramel` | Run Cloudy's Python code and write reference tensors into `.build/caramel-parity`, which Git ignores. Downloads the code (60 KB) and its Python packages (about 380 MB) into a temporary directory, unless the tensors are current. Needs [uv](https://docs.astral.sh/uv/). |
 | `mise run prepare:caramel` | Download and verify the files of Caramel-2 (2.4 GB). |
+| `mise run build:zonos3` | Build the library and `speak` with the `ZONOS3` trait. |
+| `mise run prepare:zonos3` | Download and verify ZONOS3-Small (33 GB) in `ZONOS3_WEIGHTS_DIR`. |
+| `mise run serve:zonos3` | Start the local MLX server. Downloads Python packages only. |
+| `mise run test:zonos3-server` | Test guidance, sampling options, and expert caching without weights. Downloads Python packages only. |
+| `mise run test:zonos3` | Test the Swift client with a stub. Set `ZONOS3_SERVER_URL` to test a running server too, and `ZONOS3_SAMPLES_DIR` to save WAV files. |
 | `mise run lint` | Check the formatting of the Swift sources. |
 | `mise run format` | Format the Swift sources in place. |
 
@@ -740,4 +860,5 @@ MLX tasks require Apple silicon and the Metal toolchain.
 
 AnySpeechSynthesizer is available under the [Apache License, Version 2.0](LICENSE).
 The Caramel-2 model is a port of Cloudy's code.
+The ZONOS3-Small server adapts code from MLX Audio and Zyphra.
 See [NOTICE](NOTICE).

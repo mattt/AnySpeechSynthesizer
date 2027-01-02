@@ -9,24 +9,25 @@ struct Synthesize: CancellableCommand {
             Without a text argument, the command reads the text from standard input. \
             The extension of the output file selects its type: wav is 16-bit, caf is exact Float32, and m4a is AAC. \
             The file has the model's own sample rate unless --sample-rate names another. \
-            A model ignores an option that it does not have: the caramel model has one speed and one pitch, \
-            and only the caramel model reads --tone, --seed, --steps, --takes, and --no-mastering. \
+            A model ignores an option that it does not have. \
             \(markupDiscussion)
             """
     )
 
     /// The part of the help about markup. Only a build with the caramel model has the caramel markup.
     private static var markupDiscussion: String {
+        var help = "For --markup, the system model accepts plain and ssml."
         #if MLX
-            """
-            A model does not ignore markup: the system model accepts plain and ssml, the caramel model accepts \
-            plain and caramel, and other markup is an error. \
-            With --markup caramel, the tags <p:200>, <p:500>, and <p:900> ask the caramel model \
-            for a short, a medium, or a long pause.
-            """
-        #else
-            "A model does not ignore markup: the system model accepts plain and ssml, and other markup is an error."
+            help += """
+                 With MLX, the caramel model accepts plain and caramel. \
+                With --markup caramel, the tags <p:200>, <p:500>, and <p:900> ask the caramel model \
+                for a short, a medium, or a long pause.
+                """
         #endif
+        #if ZONOS3
+            help += " The zonos3 model accepts only plain text, including cues such as [laughs] and [pause:1.5]."
+        #endif
+        return help
     }
 
     @Argument(help: "The text to speak. Several arguments are joined with spaces.")
@@ -72,14 +73,38 @@ struct Synthesize: CancellableCommand {
 
     @OptionGroup(title: "Model Options") var model: ModelOptions
 
+    #if MLX || ZONOS3
+        @Option(help: ArgumentHelp(Synthesize.seedHelp))
+        var seed: UInt64?
+
+        private static var seedHelp: String {
+            var help = "The sampling seed."
+            #if MLX
+                help += " The caramel model uses 697 by default."
+            #endif
+            #if ZONOS3
+                help += " The zonos3 model accepts 0 through \(UInt32.max) and chooses a random seed by default."
+            #endif
+            return help
+        }
+    #endif
+
     #if MLX
         @OptionGroup(title: "Caramel Options") var caramel: CaramelOptions
+    #endif
+    #if ZONOS3
+        @OptionGroup(title: "ZONOS3 Options") var zonos3: Zonos3Options
     #endif
 
     func validate() throws {
         if ssml, let markup, markup != .ssml {
             throw ValidationError("--ssml and --markup \(markup.rawValue) name different markup.")
         }
+        #if ZONOS3
+            if model.model == .zonos3, let seed, seed > UInt32.max {
+                throw ValidationError("The seed for zonos3 must be from 0 through \(UInt32.max).")
+            }
+        #endif
     }
 
     /// The markup that the options name.
@@ -96,7 +121,12 @@ struct Synthesize: CancellableCommand {
             sampleRate: sampleRate
         )
         #if MLX
-            caramel.apply(to: &options)
+            caramel.apply(to: &options, seed: seed)
+        #endif
+        #if ZONOS3
+            if model.model == .zonos3 {
+                options[custom: Zonos3SpeechSynthesisModel.self] = zonos3.options(seed: seed)
+            }
         #endif
         let voice = voice.map { SpeechSynthesizer.Voice(id: $0) }
         let synthesizer = model.synthesizer()

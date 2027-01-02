@@ -48,12 +48,22 @@ protocol StreamStateModel {
 
 /// A model whose text can have strings that one run must have whole, such as control tokens.
 ///
-/// A text that arrives in pieces is cut at a count of characters when it has no end of a sentence
-/// and no whitespace. For such a model, the pipeline does not make that cut inside one of the strings,
-/// so the model reads the string in a text in pieces as it does in a text that it gets whole.
+/// The splitter keeps each control token or cue in one segment of a text that arrives in pieces.
 protocol WholeStringModel {
     /// The strings in plain text. They have no whitespace, and no two of them can overlap in a text.
     var wholeStrings: [String] { get }
+
+    /// Whether a bracketed cue can contain spaces and sentence punctuation.
+    var keepsBracketedCues: Bool { get }
+}
+
+extension WholeStringModel {
+    var wholeStrings: [String] { [] }
+    var keepsBracketedCues: Bool { false }
+
+    func makeSentenceSplitter() -> SentenceSplitter {
+        SentenceSplitter(wholeStrings: wholeStrings, keepsBracketedCues: keepsBracketedCues)
+    }
 }
 
 /// A model that can check the settings of a request before it has the text.
@@ -152,7 +162,7 @@ struct SynthesisPipeline {
                 delivery: .incremental
             )
             self.makeReader = makeReader
-            splitter = SentenceSplitter(wholeStrings: (model as? any WholeStringModel)?.wholeStrings ?? [])
+            if let model = model as? any WholeStringModel { splitter = model.makeSentenceSplitter() }
         }
     }
 

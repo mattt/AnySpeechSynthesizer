@@ -186,3 +186,19 @@ private func readmeCustomModel() {
         try await synthesizer.speak(SpeechText(text))
     }
 #endif
+
+#if ZONOS3
+    private func readmeZonos3() async throws {
+        let synthesizer = SpeechSynthesizer(model: Zonos3SpeechSynthesisModel())
+        var options = SynthesisOptions()
+        options[custom: Zonos3SpeechSynthesisModel.self] = .init(
+            instructions: "Amused, whispering a secret at first, then laughing out loud.",
+            seed: 11
+        )
+        let text =
+            "[soft, exasperated sigh] [whispering conspiratorially] The kettle has opinions again... "
+            + "[bursts out laughing] [louder, still laughing] and this time, "
+            + "[incredulous emphasis] the neighbors can hear them!"
+        try await synthesizer.synthesize(text, to: URL(filePath: "kettle.wav"), options: options)
+    }
+#endif
