@@ -60,6 +60,10 @@ jobs:
       - name: Test
         run: swift test --skip-build --no-parallel
 
+      - name: Test the ZONOS3 client without a server or model
+        if: matrix.swift == '6.4'
+        run: swift test --traits ZONOS3 --filter Zonos3 --no-parallel
+
   test-mlx:
     permissions:
       contents: read
@@ -127,6 +131,9 @@ jobs:
       # Parallel tests can exceed their time limits on a busy runner.
       - name: Test with MLX
         run: mise run _swift:mlx -- test --skip-build --only-use-versions-from-resolved-file --traits MLX --no-parallel
+
+      - name: Test ZONOS3 and the command with both traits
+        run: mise run _swift:mlx -- test --only-use-versions-from-resolved-file --traits MLX,ZONOS3 --filter 'Zonos3|StandardInputTests' --no-parallel
 
   build-ios:
     permissions:

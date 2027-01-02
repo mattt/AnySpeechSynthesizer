@@ -14,6 +14,10 @@ let package = Package(
             name: "MLX",
             description: "Adds CaramelSpeechSynthesisModel, which runs Caramel-2 with MLX."
         ),
+        .trait(
+            name: "ZONOS3",
+            description: "Adds Zonos3SpeechSynthesisModel, which streams ZONOS3-Small speech from a local server."
+        ),
         .default(enabledTraits: []),
     ],
     dependencies: [

@@ -215,7 +215,7 @@ struct StandardInputTests {
         }
     }
 
-    /// Runs the command with a text argument and an output file, and returns its status, its messages,
+    /// Runs the command with an output file and an open input pipe, and returns its status, its messages,
     /// and the names of the files that it left.
     private func run(_ arguments: [String]) async throws -> (status: Int32, message: String, names: [String]) {
         let scratch = try makeScratch()
@@ -250,7 +250,7 @@ struct StandardInputTests {
         }
     }
 
-    /// The help names Caramel-2's markup only in a build that has the caramel model.
+    /// The help describes markup only for the models in this build.
     @Test func helpNamesTheMarkupOfTheBuild() async throws {
         let output = Pipe()
         let (process, _, _, exit) = try start(arguments: ["synthesize", "--help"], output: output)
@@ -266,6 +266,13 @@ struct StandardInputTests {
             #expect(!help.contains("--markup caramel"))
             #expect(!help.contains("plain and caramel"))
             #expect(!help.contains("<p:"))
+        #endif
+        #if ZONOS3
+            #expect(help.contains("The zonos3 model accepts only plain text"))
+            #expect(help.contains("--instructions"))
+        #else
+            #expect(!help.contains("zonos3"))
+            #expect(!help.contains("--instructions"))
         #endif
     }
 
@@ -283,7 +290,42 @@ struct StandardInputTests {
         #expect(contradictory.names.isEmpty)
     }
 
+    #if ZONOS3
+        /// The options parse, but ZONOS3 rejects SSML before it contacts a server.
+        @Test func theZonos3ModelAcceptsItsOptionsAndRefusesSSML() async throws {
+            let result = try await run([
+                "Hello.", "--model", "zonos3", "--ssml", "--voice", "reader", "--instructions", "Read softly.",
+                "--seed", String(UInt32.max), "--temperature", "0", "--maximum-duration", "10",
+                "--reference-guidance", "1", "--instruction-guidance", "2", "--tag-guidance", "5",
+                "--top-p", "0.5", "--no-pauses",
+            ])
+            #expect(result.status == 1, "\(result.message)")
+            #expect(result.message == "error: The model does not accept ssml markup. It accepts: plain.\n")
+            #expect(result.names.isEmpty)
+        }
+
+        @Test(arguments: [
+            ["--seed", "4294967296"], ["--temperature", "3"], ["--maximum-duration", "0"],
+            ["--reference-guidance", "0"], ["--instruction-guidance", "6"], ["--tag-guidance", "nan"],
+            ["--top-p", "2"],
+        ])
+        func theZonos3ModelRefusesInvalidOptionsBeforeReadingStandardInput(flags: [String]) async throws {
+            let result = try await run(["--model", "zonos3"] + flags)
+            #expect(result.status == 64, "\(result.message)")
+            #expect(result.message.contains("must be"), "\(result.message)")
+            #expect(result.names.isEmpty)
+        }
+    #endif
+
     #if MLX
+        /// Caramel keeps its full range of seeds, including in a build that also has ZONOS3.
+        @Test func caramelAcceptsA64BitSeed() async throws {
+            let result = try await run(["Hello.", "--model", "caramel", "--seed", String(UInt64.max), "--ssml"])
+            #expect(result.status == 1, "\(result.message)")
+            #expect(result.message.contains("does not accept ssml markup"), "\(result.message)")
+            #expect(result.names.isEmpty)
+        }
+
         /// `--markup caramel` gives the text to the model with Caramel-2's markup.
         /// A model that does not accept that markup refuses the request, as for other markup.
         @Test func caramelMarkupIsAnErrorForTheSystemModel() async throws {

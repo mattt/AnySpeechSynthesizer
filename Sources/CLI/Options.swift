@@ -6,6 +6,9 @@ enum Engine: String, CaseIterable, ExpressibleByArgument {
     #if MLX
         case caramel
     #endif
+    #if ZONOS3
+        case zonos3
+    #endif
 }
 
 /// The markup of the text, for the `--markup` option.
@@ -30,13 +33,21 @@ enum Markup: String, CaseIterable, ExpressibleByArgument {
 
 /// Options that select a speech synthesis model.
 struct ModelOptions: ParsableArguments {
-    #if MLX
-        @Option(help: "The speech synthesis model. Install the caramel model's files with the prepare subcommand.")
-        var model: Engine = .system
-    #else
-        @Option(help: "The speech synthesis model. A build with the MLX trait adds the caramel model.")
-        var model: Engine = .system
-    #endif
+    @Option(help: ArgumentHelp(ModelOptions.modelHelp))
+    var model: Engine = .system
+
+    private static var modelHelp: String {
+        var help = "The speech synthesis model."
+        #if MLX
+            help += " Install the caramel model's files with the prepare subcommand."
+        #else
+            help += " A build with the MLX trait adds the caramel model."
+        #endif
+        #if ZONOS3
+            help += " The zonos3 model uses the server at \(Zonos3SpeechSynthesisModel.defaultBaseURL)."
+        #endif
+        return help
+    }
 
     func synthesizer() -> SpeechSynthesizer {
         switch model {
@@ -45,6 +56,10 @@ struct ModelOptions: ParsableArguments {
         #if MLX
             case .caramel:
                 SpeechSynthesizer(model: CaramelSpeechSynthesisModel())
+        #endif
+        #if ZONOS3
+            case .zonos3:
+                SpeechSynthesizer(model: Zonos3SpeechSynthesisModel())
         #endif
         }
     }
@@ -60,9 +75,6 @@ struct ModelOptions: ParsableArguments {
             )
         )
         var tone: String?
-
-        @Option(help: "The seed of the caramel model's noise. The default is 697.")
-        var seed: UInt64?
 
         @Option(
             help: ArgumentHelp(
@@ -112,7 +124,7 @@ struct ModelOptions: ParsableArguments {
         }
 
         /// Sets the options of the caramel model. A model reads only its own custom options.
-        func apply(to options: inout SynthesisOptions) {
+        func apply(to options: inout SynthesisOptions, seed: UInt64?) {
             guard tone != nil || seed != nil || steps != nil || takes != nil || noMastering else { return }
             options[custom: CaramelSpeechSynthesisModel.self] = .init(
                 tone: tone.flatMap { CaramelSpeechSynthesisModel.Tone(named: $0) },
@@ -121,6 +133,65 @@ struct ModelOptions: ParsableArguments {
                 takes: takes,
                 mastersLoudness: noMastering ? false : nil
             )
+        }
+    }
+#endif
+
+#if ZONOS3
+    /// Options that the local ZONOS3 server reads.
+    struct Zonos3Options: ParsableArguments {
+        @Option(help: "Describe the voice, delivery, or recording.")
+        var instructions: String?
+
+        @Option(help: "The sampling temperature, from 0 through 2.")
+        var temperature: Double?
+
+        @Option(help: "The limit on speech in seconds, greater than 0 and at most 600.")
+        var maximumDuration: Double?
+
+        @Option(help: "The guidance scale for the reference recording, from 1 through 5.")
+        var referenceGuidance: Double?
+
+        @Option(help: "The guidance scale for --instructions, from 1 through 5.")
+        var instructionGuidance: Double?
+
+        @Option(help: "The guidance scale for cues in brackets, from 1 through 5.")
+        var tagGuidance: Double?
+
+        @Option(help: "The cumulative probability threshold, from 0 through 1. Zero selects the most likely token.")
+        var topP: Double?
+
+        @Flag(
+            help: ArgumentHelp(
+                """
+                Let the model choose where to pause for 0.35 seconds or longer. \
+                A tag for a pause of that length, such as [pause:1.5], overrides this flag \
+                and asks for long pauses only where marked.
+                """
+            )
+        )
+        var noPauses = false
+
+        func options(seed: UInt64?) -> Zonos3SpeechSynthesisModel.CustomSynthesisOptions {
+            .init(
+                instructions: instructions,
+                seed: seed.flatMap(UInt32.init(exactly:)),
+                temperature: temperature,
+                maximumDuration: maximumDuration,
+                referenceGuidance: referenceGuidance,
+                instructionGuidance: instructionGuidance,
+                tagGuidance: tagGuidance,
+                topP: topP,
+                pauses: noPauses ? false : nil
+            )
+        }
+
+        func validate() throws {
+            do {
+                try options(seed: nil).validate()
+            } catch let error as SpeechSynthesisError {
+                throw ValidationError(error.message)
+            }
         }
     }
 #endif

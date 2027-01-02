@@ -50,6 +50,8 @@ struct SentenceSplitter {
 
     /// Strings that a cut at the limit does not divide, as UTF-16 code units.
     private let wholeStrings: [[UInt16]]
+    /// Whether cuts must stay outside bracketed cues.
+    private let keepsBracketedCues: Bool
     /// The text that is not in a returned segment yet.
     private var rest = ""
     /// The offset of `rest` in the whole text, in UTF-16 code units.
@@ -63,15 +65,18 @@ struct SentenceSplitter {
 
     /// Creates a splitter.
     ///
-    /// - Parameter wholeStrings: Strings that a cut at the limit does not divide,
-    ///   such as the control tokens of a model. A cut that would be inside one is after it,
-    ///   so that segment is longer than the limit, or before it when a combining mark follows the string.
-    ///   Such a cut waits for more text only while the text that has arrived ends with one of the strings
-    ///   or with the start of one, from a place before the limit.
-    ///   The strings have no whitespace,
-    ///   and no two of them can overlap in a text.
-    init(wholeStrings: [String] = []) {
+    /// - Parameters:
+    ///   - wholeStrings: Strings that a cut at the limit does not divide,
+    ///     such as the control tokens of a model. A cut that would be inside one is after it,
+    ///     so that segment is longer than the limit, or before it when a combining mark follows the string.
+    ///     Such a cut waits for more text only while the text that has arrived ends with one of the strings
+    ///     or with the start of one, from a place before the limit.
+    ///     The strings have no whitespace,
+    ///     and no two of them can overlap in a text.
+    ///   - keepsBracketedCues: Whether to keep cues such as `[bursts out laughing]` whole.
+    init(wholeStrings: [String] = [], keepsBracketedCues: Bool = false) {
         self.wholeStrings = wholeStrings.map { Array($0.utf16) }.filter { $0.count > 1 }
+        self.keepsBracketedCues = keepsBracketedCues
     }
 
     /// Adds the next piece of the text, and returns the segments that are complete.
@@ -109,17 +114,26 @@ struct SentenceSplitter {
             }
             let window = text[..<limit]
             let isFull = window.endIndex < text.endIndex
+            let isFinal = isEnded && !isFull
+            let probe = keepsBracketedCues ? maskingCues(in: window, isFinal: isFinal) : window
+            func original(_ index: String.Index) -> String.Index {
+                guard keepsBracketedCues else { return index }
+                return window.utf16.index(start, offsetBy: probe.utf16.distance(from: probe.startIndex, to: index))
+            }
             // Text after the limit does not make an end certain: it would not be there for every piece.
-            if let end = sentenceEnd(in: window, isFinal: isEnded && !isFull) {
+            if let boundary = sentenceEnd(in: probe, isFinal: isFinal) {
+                let end = original(boundary)
                 take(String(window[..<end]), into: &segments)
                 start = end
                 continue
             }
             // Text under the limit can still get the end of its sentence.
             guard isFull else { break }
-            var end = window.endIndex
-            if let space = window.lastIndex(where: \.isWhitespace), space > window.startIndex {
-                end = window.index(after: space)
+            // A single unclosed cue can fill the UTF-16 limit with a few very long characters.
+            // When there is nothing before it to take, the original limit still makes progress.
+            var end = probe.isEmpty ? limit : original(probe.endIndex)
+            if let space = probe.lastIndex(where: \.isWhitespace), space > probe.startIndex {
+                end = original(probe.index(after: space))
             } else if !wholeStrings.isEmpty {
                 // A string that starts before the cut can end after it.
                 // Wait only while the text that has arrived can still become such a string.
@@ -131,6 +145,27 @@ struct SentenceSplitter {
         }
         rest = String(rest[start...])
         return segments
+    }
+
+    /// Hides the punctuation and spaces of cues only while choosing a cut.
+    /// Each replacement has the original UTF-16 length so a cut has the same offset in both strings.
+    /// A cue that might continue past the window shortens the probe to just before its opening bracket.
+    /// A newline, a nested opening bracket, or more than 80 characters ends that wait.
+    private func maskingCues(in text: Substring, isFinal: Bool) -> Substring {
+        guard text.contains("[") else { return text }
+        var probe = ""
+        var start = text.startIndex
+        for cue in text.matches(of: /\[[^\[\]\r\n]{0,80}(?:\]|\z)/) {
+            probe += text[start ..< cue.range.lowerBound]
+            guard cue.output.last == "]" else {
+                if isFinal { probe += text[cue.range.lowerBound...] }
+                return probe[...]
+            }
+            probe += String(repeating: "X", count: cue.output.utf16.count)
+            start = cue.range.upperBound
+        }
+        probe += text[start...]
+        return probe[...]
     }
 
     /// Returns the end of the part of a text that is within the limits of a segment.
